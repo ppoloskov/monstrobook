@@ -16,6 +16,23 @@
 
 # About
 
+## Go backend rewrite
+
+This checkout also contains an experimental Go rewrite of the server, targeting
+drop-in replacement of pinned v2.37.2. See [go-backend/README.md](go-backend/README.md);
+agents start at [agents.md](agents.md). Simplification preserves implemented
+functionality, including server backups/restore and manual audio conversion and
+embedding. The proposed D02 feature cuts were withdrawn before publication. The current
+[roadmap](go-backend/ROADMAP.md) proposes compatibility-first work; the
+[handover](go-backend/handover.md) records actual checks and open risks.
+Architecture/planning/review belong to the architect; bounded execution goes
+to cheap capable workers. Preserve database/rollback and real client semantics;
+byte parity and a numerical line-reduction target are not product gates.
+The [test/oracle/corpus implementation](go-backend/TEST-COMPATIBILITY-IMPLEMENTATION.md)
+separates representation diagnostics from client/data gates, with assertion-level
+traceability and explicit validation/skips. Production behavior is unchanged.
+All development is on `master`; reviewed ready commits are pushed to this fork.
+
 Audiobookshelf is a self-hosted audiobook and podcast server.
 
 ### Features

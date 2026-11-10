@@ -1,0 +1,276 @@
+name: Build and Push Go Docker Image
+
+# Builds ghcr.io/<owner>/audiobookshelf-go: the stock web client served by the
+# Go server in go-backend/ (see Dockerfile.go). Pull requests build the image
+# but never push it.
+
+on:
+  push:
+    branches: [master]
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: '0'
+
+jobs:
+  verify:
+    name: Verify Go backend
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go-backend/go.mod
+          cache-dependency-path: go-backend/go.sum
+
+      # Scanner tests require FFmpeg/ffprobe and fail (not skip) without them.
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      # Build-time only: sqlc generates internal/db/sqlc and is never imported
+      # by production code. Pinned to the owner-approved v1.31.1 release.
+      - name: Install sqlc v1.31.1
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          curl -sSfL -o "$dir/sqlc.tar.gz" https://github.com/sqlc-dev/sqlc/releases/download/v1.31.1/sqlc_1.31.1_linux_amd64.tar.gz
+          echo "497ae4fcdfa64c5b0c311ffe4c2bd991e43991e82e5367792ed78bc2dca27354  $dir/sqlc.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/sqlc.tar.gz" -C "$dir" sqlc
+          sudo install -m 0755 "$dir/sqlc" /usr/local/bin/sqlc
+          sqlc version
+
+      # Fails when the committed generated code is stale: a changed tracked
+      # file, or a generated file that is not committed.
+      - name: Generated code is current (sqlc)
+        run: |
+          make sqlc SQLC=sqlc
+          git diff --exit-code go-backend/internal/db/sqlc
+          test -z "$(git ls-files --others --exclude-standard go-backend/internal/db/sqlc)"
+
+      - name: Build
+        working-directory: go-backend
+        run: go build ./...
+
+      - name: Vet
+        working-directory: go-backend
+        run: go vet ./...
+
+      - name: Test
+        working-directory: go-backend
+        run: go test ./...
+
+      - name: Architecture ratchet
+        working-directory: go-backend
+        run: go run ./tools/ratchet
+
+      - name: One-connection pool guard (no nested queries)
+        working-directory: go-backend
+        run: go run ./tools/dbnest
+
+      - name: Enforce dependency boundaries
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          working-directory: go-backend
+          args: --config=../.golangci.yml --timeout=5m ./...
+
+      - name: Cross-compile linux/arm64
+        working-directory: go-backend
+        env:
+          GOOS: linux
+          GOARCH: arm64
+        run: go build -trimpath -ldflags "-s -w" -o /tmp/audiobookshelf-go-arm64 ./cmd/audiobookshelf-go
+
+  # Advisory since ROADMAP V1: the Node differential against TS v2.37.2 still
+  # runs and reports, but the image is gated by verify (Go contract,
+  # persistence and journey tests) and rollback.
+  parity:
+    name: Upstream parity (advisory)
+    needs: verify
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    env:
+      SSRF_REQUEST_FILTER_WHITELIST: 127.0.0.1
+      ABS_PARITY_REQUIRE_SOCKETIO: '1'
+      NODE_PATH: /tmp/abs-parity-node-deps/node_modules
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go-backend/go.mod
+          cache-dependency-path: go-backend/go.sum
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      # The harness verifies the oracle source matches the pinned upstream
+      # commit (tools/parity/lib/oracle.cjs: git diff --quiet <sha>); a
+      # depth-1 checkout does not contain it.
+      - name: Fetch pinned upstream commit
+        run: git fetch --no-tags --depth=1 origin edb1f7efc92ecacdef51aafb4d9d5054ce10604f
+
+      - name: Install pinned upstream dependencies
+        run: npm ci
+
+      - name: Build upstream Node server (behavior oracle)
+        run: npm run build:server
+
+      - name: Install JavaScript Socket.IO v4 probe client
+        run: npm install --prefix /tmp/abs-parity-node-deps --no-save socket.io-client@4.8.1
+
+      - name: Core differential (Node vs Go on fresh fixtures)
+        env:
+          TMPDIR: ${{ runner.temp }}/abs-parity-work
+        run: |
+          mkdir -p "$TMPDIR"
+          node go-backend/tools/parity/suite-runner.cjs core
+
+      - name: In-place replacement trial
+        run: node go-backend/tools/parity/replacement-trial.cjs --work "$RUNNER_TEMP/abs-replacement-work"
+
+      - name: New content after the swap (scan trial)
+        run: node go-backend/tools/parity/scan-trial.cjs --work "$RUNNER_TEMP/abs-scan-work"
+
+      # Every route upstream registers must be handled by Go, not answered with
+      # the 501 fallback. Reuses the seeded trial installation (read-only
+      # snapshot restored first); runs last because it mutates the work dir.
+      - name: Route probe (no not-implemented fallback)
+        run: node go-backend/tools/parity/route-probe.cjs --work "$RUNNER_TEMP/abs-replacement-work"
+
+      - name: Upload parity work directories and reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-work
+          path: |
+            ${{ runner.temp }}/abs-parity-work
+            ${{ runner.temp }}/abs-replacement-work
+            ${{ runner.temp }}/abs-scan-work
+          if-no-files-found: warn
+          retention-days: 7
+
+  # The only job that still starts Node after V1 (ROADMAP F7b): TS v2.37.2 must
+  # reopen a database the Go server wrote. Runs the rollback part of the
+  # replacement trial alone (login, progress, bookmark, offline session sync on
+  # Go, then upstream boots on that database).
+  rollback:
+    name: Rollback (TS reopens Go's database)
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      SSRF_REQUEST_FILTER_WHITELIST: 127.0.0.1
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go-backend/go.mod
+          cache-dependency-path: go-backend/go.sum
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Fetch pinned upstream commit
+        run: git fetch --no-tags --depth=1 origin edb1f7efc92ecacdef51aafb4d9d5054ce10604f
+
+      - name: Install pinned upstream dependencies
+        run: npm ci
+
+      - name: Build upstream Node server (rollback target)
+        run: npm run build:server
+
+      - name: Rollback check (TS reopens the Go-written database)
+        run: node go-backend/tools/parity/replacement-trial.cjs --rollback-only --work "$RUNNER_TEMP/abs-rollback-work"
+
+      - name: Upload rollback work directory and report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollback-work
+          path: ${{ runner.temp }}/abs-rollback-work
+          if-no-files-found: warn
+          retention-days: 7
+
+  image:
+    name: Build and push image
+    needs: [verify, rollback]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/audiobookshelf-go
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+            type=semver,pattern={{version}}
+            type=ref,event=pr
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to ghcr
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.go
+          build-args: |
+            VCS_REF=${{ github.sha }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
