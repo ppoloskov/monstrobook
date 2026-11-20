@@ -77,6 +77,22 @@ Per-area facts of the old code (routes, tables, hazards) are in
 
 ## Next
 
+- [x] **Twin-Server Differential Oracle (`testmachine/oracle/`):** Replaced the
+  532k-LOC legacy verification stack (`scenarios/`, `parity/`, `register/`,
+  `contracts/{parity,shapes,verification-review}/`, `reports/`, `cmd/verify`,
+  and `internal/contracttest/`) with a 12.5k-LOC live TS-vs-Go differential
+  oracle ([testmachine/oracle/README.md](testmachine/oracle/README.md)):
+  - **218/218 (100%)** in-scope upstream routes exercised live (**213/218 = 97.7%** happy-path, **214/218 = 98.2%** error-probed); **8/9** inbound & **51/62** outbound Socket.IO events observed live.
+  - **78.1%** TS v2.37.2 V8 in-scope lines (**80.9%** functions) and **69.5%** weighted Go server statement coverage in ~90s via `make verify`.
+  - **169/169 (100%)** non-skipped web `$axios` routes exercised in flows, 6/6 web Socket.IO emitters exercised, Playwright `web-e2e.mjs` for `client/dist`, and `cmd/abs-record` mobile capture proxy CLI.
+  - Standalone `gen_routes.mjs` scans `server/` directly for clean upstream version bumps.
+- [ ] **Go parity refactoring & fixes (driven by `go-parity-backlog.md`):** Close
+  the unexpected Go-vs-TS findings surfaced by `make oracle` (or record
+  client-safe intentional improvements in `testmachine/oracle/divergences.json`)
+  until `make verify` exits zero.
+- [ ] **Device acceptance of the mobile apps** (using `cmd/abs-record` against
+  real iOS/Android apps).
+
 Open follow-ups (details in [handover.md](handover.md)):
 
 - Replace the `logging` printf helpers with `slog` and delete them.

@@ -6,13 +6,50 @@ rules, the packages, the foundation APIs and the conventions. Then
 [ROADMAP.md](ROADMAP.md) (what is next). The Go engineering rules and review
 checklist are in the root [agents.md](../agents.md).
 
-## Roles
+## Verification & Roles
+
+The authoritative verification machine is the **Twin-Server Differential Oracle**
+under [testmachine/oracle/](testmachine/oracle/README.md), replacing the retired
+hand-written scenario/register/parity/contracttest stack (~530k LOC removed on
+2026-11-20).
+
+- Run `make verify` (alias `make check` / `make oracle`) from the repository root
+  with Node 22 and the WebP FFmpeg prefix in [TESTING.md](TESTING.md). It boots
+  pinned TS v2.37.2 (`NODE_V8_COVERAGE`) and Go (`GOCOVERDIR`) side by side,
+  diffs HTTP, all 26 SQLite tables + `typeof()`, 3-audience Socket.IO, FS, and
+  outbound stubs, verifies bidirectional TS↔Go rollback, checks real web/mobile
+  client coverage, and writes `go-parity-backlog.md`.
+- Run `make oracle-unit` for fast pure-Go `-race` differ/mutation tests.
+- Intentional Go improvements over upstream bugs live in
+  [testmachine/oracle/divergences.json](testmachine/oracle/divergences.json).
+- Approved V8 coverage exclusions live in
+  [testmachine/oracle/coverage-exclusions.json](testmachine/oracle/coverage-exclusions.json).
+- Current active phase: **Go parity refactoring & fixes**, driven by the
+  prioritized `go-parity-backlog.md` emitted by `make oracle`. Live deployment
+  remains separately authorized.
 
 - The architect (an expensive model) designs, writes task briefs, reviews
   diffs and commits.
-- Workers run on Sonnet or a cheaper model at medium effort and execute one
-  brief each. A worker does not commit, push, add dependencies or change files
-  outside its write set.
+- Workers run on a cheaper capable model and execute one bounded brief each. A
+  worker does not commit, push, add dependencies or change files outside its
+  write set.
+
+## Agent cost policy
+
+Owner direction, 2026-11-15.
+
+- Subagents run on Sonnet at medium effort. No larger model unless the owner
+  asks.
+- At most 3-4 subagents in parallel per wave.
+- No owner/reviewer loop on every packet. At most one review pass, for
+  failures, high-risk packets or a sampled subset; that reviewer fixes what it
+  finds.
+- Before launching more than 10 agent tasks, give a plan with an estimated
+  cost and get the owner's confirmation.
+- Highest-value work first, so a usage-limit stop leaves it done.
+- Say at once when no subagents are running although delegated work is
+  expected.
+- Cluster test failures by root cause before fixing anything.
 
 ## Rules for a worker
 
@@ -27,7 +64,7 @@ checklist are in the root [agents.md](../agents.md).
    and let `internal/server` fill it.
 4. Follow the quirk policy: keep a behaviour only for a persisted value or a
    real client. When unsure, look at `../client` and
-   `contracts/mobile-client-audit.md`, then choose the simple behaviour and
+   `testmachine/contracts/mobile-client-audit.md`, then choose the simple behaviour and
    list it in your report. Add it to [docs/CHANGES.md](docs/CHANGES.md) if a
    client can see it.
 5. Test through the package's routes on `dbtest.New` or `dbtest.Fixture`.
@@ -57,7 +94,8 @@ gofmt -l . && go vet ./... && go test ./... -count=1      # FFmpeg prefix: TESTI
 CGO_ENABLED=1 go test -race ./internal/<changed>/...
 ```
 
-`make check` at the repository root runs the first line. Before a push: the
+`make check` at the repository root is an alias for the upstream-first
+`make verify` gate. Before a push: the
 rollback check (ARCHITECTURE "Testing") and both Linux cross-builds
 (`GOOS=linux GOARCH=amd64|arm64 CGO_ENABLED=0 go build ./cmd/audiobookshelf-go`).
 Development is on `master` only. Deployment is separately authorised.
