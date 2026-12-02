@@ -33,11 +33,11 @@ func (t *epochMS) UnmarshalJSON(data []byte) error {
 		if json.Unmarshal(data, &text) != nil {
 			return nil
 		}
-		parsed, err := strconv.ParseInt(text, 10, 64)
+		parsed, err := strconv.ParseFloat(text, 64)
 		if err != nil {
 			return nil
 		}
-		n = float64(parsed)
+		n = parsed
 	}
 	if !math.IsNaN(n) && !math.IsInf(n, 0) {
 		*t = epochMS(n)
@@ -205,6 +205,9 @@ func (h *Handler) syncLocal(r *http.Request, user *auth.Principal, upload localS
 	}
 	updated, started := int64(upload.UpdatedAt), int64(upload.StartedAt)
 	if updated == 0 {
+		updated = started // PlaybackSession.js:162
+	}
+	if updated == 0 {
 		updated = time.Now().UnixMilli()
 	}
 	if started == 0 {
@@ -236,11 +239,16 @@ func (h *Handler) syncLocal(r *http.Request, user *auth.Principal, upload localS
 	s.StartTime, s.CurrentTime, s.TimeListening, s.StartedAt = upload.StartTime, upload.CurrentTime, upload.TimeListening, started
 	s.MediaMetadata = overlayMetadata(m.metadata, upload.MediaMetadata)
 	s.DeviceInfo = device // s.Duration stays the item's: the client's is always replaced (PlaybackSessionManager.js:203)
-	if err = h.save(ctx, s); err != nil {
+	stale, err := h.saveLocal(ctx, s)
+	if err != nil {
 		if errors.Is(err, errSessionForbidden) {
 			return failForbidden("Session belongs to another user", err)
 		}
 		return fail("Failed to save session", err)
+	}
+	if stale {
+		slog.Debug("ignoring stale local session payload", "session", id, "user", user.ID, "updatedAt", updated)
+		return localResult{ID: &id, Success: true, ProgressSynced: db.Ptr(false)}
 	}
 	synced, err := h.syncProgress(ctx, s, 0, &updated)
 	if err != nil {

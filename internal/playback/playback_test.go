@@ -619,6 +619,9 @@ func TestLocalSyncStoresOnceAndRespectsNewerProgress(t *testing.T) {
 	if position != 30 {
 		t.Fatalf("a stale upload moved the progress to %v", position)
 	}
+	if e.count(t, `SELECT COUNT(*) FROM playbackSessions WHERE id = ? AND timeListening = 9 AND currentTime = 30`, id) != 1 {
+		t.Fatalf("a stale replay overwrote the stored playbackSessions row %q", id)
+	}
 	if w := e.expect(t, 500, listenerID, "POST", "/api/session/local", `{"id":"x","libraryItemId":"nope"}`); !strings.Contains(w.Body.String(), "Media item not found") {
 		t.Fatalf("body %q", w.Body.String())
 	}
@@ -943,6 +946,9 @@ func TestDeleteHistoryOwnership(t *testing.T) {
 }
 
 func TestIdleSessionReapingAndActivityRefresh(t *testing.T) {
+	if defaultIdleTTL != 36*time.Hour {
+		t.Fatalf("defaultIdleTTL = %v, want 36h", defaultIdleTTL)
+	}
 	base := newEnv(t)
 	store, err := settings.NewStore(context.Background(), base.d, func(string) string { return "" }, t.TempDir())
 	if err != nil {
@@ -981,4 +987,204 @@ func TestIdleSessionReapingAndActivityRefresh(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("session %s was not reaped after becoming idle", id1)
+}
+
+func TestLocalSyncStaleReplayAndTimestampHandling(t *testing.T) {
+	e := newEnv(t)
+
+	// 1. Replaying an older payload for an already-closed session id preserves
+	// both playbackSessions and mediaProgresses, returns 200 with progressSynced=false,
+	// and does not emit user_item_progress_updated.
+	closedID := e.startDirect(t, sagaItem)
+	e.expect(t, 200, listenerID, "POST", "/api/session/"+closedID+"/sync", `{"currentTime":40,"timeListened":7,"duration":60}`)
+	e.expect(t, 200, listenerID, "POST", "/api/session/"+closedID+"/close", `{}`)
+
+	var storedSess struct {
+		CurrentTime   float64 `db:"currentTime"`
+		TimeListening float64 `db:"timeListening"`
+		UpdatedAt     db.Time `db:"updatedAt"`
+	}
+	e.row(t, &storedSess, `SELECT currentTime, timeListening, updatedAt FROM playbackSessions WHERE id = ?`, closedID)
+	var storedProg struct {
+		CurrentTime float64 `db:"currentTime"`
+		UpdatedAt   db.Time `db:"updatedAt"`
+	}
+	e.row(t, &storedProg, `SELECT currentTime, updatedAt FROM mediaProgresses WHERE userId = ? AND mediaItemId = ?`, listenerID, sagaBook)
+
+	eventsBefore := e.events("user_item_progress_updated")
+	staleLocal := fmt.Sprintf(`{"id":%q,"libraryItemId":%q,"currentTime":5,"timeListening":1,"startedAt":%d,"updatedAt":%d}`,
+		closedID, sagaItem, storedSess.UpdatedAt.Millis()-20000, storedSess.UpdatedAt.Millis()-10000)
+	e.expect(t, 200, listenerID, "POST", "/api/session/local", staleLocal)
+
+	staleAll := fmt.Sprintf(`{"sessions":[{"id":%q,"libraryItemId":%q,"currentTime":8,"timeListening":2,"startedAt":%d,"updatedAt":%d}]}`,
+		closedID, sagaItem, storedSess.UpdatedAt.Millis()-15000, storedSess.UpdatedAt.Millis()-5000)
+	var allRes struct {
+		Results []localResult `json:"results"`
+	}
+	if err := json.Unmarshal(e.expect(t, 200, listenerID, "POST", "/api/session/local-all", staleAll).Body.Bytes(), &allRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(allRes.Results) != 1 || !allRes.Results[0].Success || allRes.Results[0].ProgressSynced == nil || *allRes.Results[0].ProgressSynced {
+		t.Fatalf("stale replay local-all result = %+v, want success=true progressSynced=false", allRes.Results)
+	}
+	if got := e.events("user_item_progress_updated"); got != eventsBefore {
+		t.Fatalf("stale replay emitted user_item_progress_updated (%d -> %d)", eventsBefore, got)
+	}
+
+	var afterSess struct {
+		CurrentTime   float64 `db:"currentTime"`
+		TimeListening float64 `db:"timeListening"`
+		UpdatedAt     db.Time `db:"updatedAt"`
+	}
+	e.row(t, &afterSess, `SELECT currentTime, timeListening, updatedAt FROM playbackSessions WHERE id = ?`, closedID)
+	if afterSess.CurrentTime != storedSess.CurrentTime || afterSess.TimeListening != storedSess.TimeListening || afterSess.UpdatedAt.Millis() != storedSess.UpdatedAt.Millis() {
+		t.Fatalf("stale replay modified playbackSessions: got %+v (ms=%d), want %+v (ms=%d)",
+			afterSess, afterSess.UpdatedAt.Millis(), storedSess, storedSess.UpdatedAt.Millis())
+	}
+	var afterProg struct {
+		CurrentTime float64 `db:"currentTime"`
+		UpdatedAt   db.Time `db:"updatedAt"`
+	}
+	e.row(t, &afterProg, `SELECT currentTime, updatedAt FROM mediaProgresses WHERE userId = ? AND mediaItemId = ?`, listenerID, sagaBook)
+	if afterProg.CurrentTime != storedProg.CurrentTime || afterProg.UpdatedAt.Millis() != storedProg.UpdatedAt.Millis() {
+		t.Fatalf("stale replay modified mediaProgresses: got %+v, want %+v", afterProg, storedProg)
+	}
+
+	// 2. Uploading a local session with startedAt set and updatedAt omitted uses
+	// startedAt rather than now, and does not overwrite newer progress.
+	startedOnlyID := "11111111-1111-4111-8111-111111111111"
+	olderStarted := storedProg.UpdatedAt.Millis() - 120000
+	startedOnlyBody := fmt.Sprintf(`{"sessions":[{"id":%q,"libraryItemId":%q,"currentTime":3,"timeListening":2,"startedAt":%d}]}`,
+		startedOnlyID, sagaItem, olderStarted)
+	if err := json.Unmarshal(e.expect(t, 200, listenerID, "POST", "/api/session/local-all", startedOnlyBody).Body.Bytes(), &allRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(allRes.Results) != 1 || !allRes.Results[0].Success || allRes.Results[0].ProgressSynced == nil || *allRes.Results[0].ProgressSynced {
+		t.Fatalf("startedAt-only result = %+v, want success=true progressSynced=false", allRes.Results)
+	}
+	var gotUpdated db.Time
+	e.row(t, &gotUpdated, `SELECT updatedAt FROM playbackSessions WHERE id = ?`, startedOnlyID)
+	if gotUpdated.Millis() != olderStarted {
+		t.Fatalf("updatedAt = %d, want startedAt fallback %d", gotUpdated.Millis(), olderStarted)
+	}
+	e.row(t, &afterProg, `SELECT currentTime, updatedAt FROM mediaProgresses WHERE userId = ? AND mediaItemId = ?`, listenerID, sagaBook)
+	if afterProg.CurrentTime != storedProg.CurrentTime || afterProg.UpdatedAt.Millis() != storedProg.UpdatedAt.Millis() {
+		t.Fatalf("startedAt-only stale upload moved progress: got %+v, want %+v", afterProg, storedProg)
+	}
+
+	// 3. Stringified float updatedAt (e.g. "1700000000000.0") is parsed accurately.
+	floatID := "22222222-2222-4222-8222-222222222222"
+	floatBody := fmt.Sprintf(`{"id":%q,"libraryItemId":%q,"currentTime":4,"timeListening":2,"startedAt":"1699999940000.0","updatedAt":"1700000000000.0"}`,
+		floatID, sagaItem)
+	e.expect(t, 200, listenerID, "POST", "/api/session/local", floatBody)
+	var floatTimes struct {
+		CreatedAt db.Time `db:"createdAt"`
+		UpdatedAt db.Time `db:"updatedAt"`
+	}
+	e.row(t, &floatTimes, `SELECT createdAt, updatedAt FROM playbackSessions WHERE id = ?`, floatID)
+	if floatTimes.CreatedAt.Millis() != 1699999940000 || floatTimes.UpdatedAt.Millis() != 1700000000000 {
+		t.Fatalf("stringified float timestamps = (%d, %d), want (1699999940000, 1700000000000)",
+			floatTimes.CreatedAt.Millis(), floatTimes.UpdatedAt.Millis())
+	}
+
+	// 4. Two past offline sessions for a book with NO prior mediaProgress:
+	// uploading T1 first preserves T1 on creation so T2 (newer than T1, still < now)
+	// succeeds with progressSynced=true and updates progress to T2.
+	if n := e.count(t, `SELECT COUNT(*) FROM mediaProgresses WHERE userId = ? AND mediaItemId = ?`, rootID, novelBook); n != 0 {
+		t.Fatalf("expected no prior progress for rootID/novelBook, found %d", n)
+	}
+	now := time.Now().UnixMilli()
+	t1 := now - 2*int64(time.Hour/time.Millisecond)
+	t2 := now - int64(time.Hour/time.Millisecond)
+	past1 := fmt.Sprintf(`{"sessions":[{"id":"33333333-3333-4333-8333-333333333333","libraryItemId":%q,"currentTime":10,"timeListening":10,"startedAt":%d,"updatedAt":%d}]}`,
+		novelItem, t1-10000, t1)
+	if err := json.Unmarshal(e.expect(t, 200, rootID, "POST", "/api/session/local-all", past1).Body.Bytes(), &allRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(allRes.Results) != 1 || !allRes.Results[0].Success || allRes.Results[0].ProgressSynced == nil || !*allRes.Results[0].ProgressSynced {
+		t.Fatalf("past session T1 result = %+v, want success=true progressSynced=true", allRes.Results)
+	}
+
+	past2 := fmt.Sprintf(`{"sessions":[{"id":"44444444-4444-4444-8444-444444444444","libraryItemId":%q,"currentTime":25,"timeListening":15,"startedAt":%d,"updatedAt":%d}]}`,
+		novelItem, t2-15000, t2)
+	if err := json.Unmarshal(e.expect(t, 200, rootID, "POST", "/api/session/local-all", past2).Body.Bytes(), &allRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(allRes.Results) != 1 || !allRes.Results[0].Success || allRes.Results[0].ProgressSynced == nil || !*allRes.Results[0].ProgressSynced {
+		t.Fatalf("past session T2 result = %+v, want success=true progressSynced=true", allRes.Results)
+	}
+	var novelProg struct {
+		CurrentTime float64 `db:"currentTime"`
+		UpdatedAt   db.Time `db:"updatedAt"`
+	}
+	e.row(t, &novelProg, `SELECT currentTime, updatedAt FROM mediaProgresses WHERE userId = ? AND mediaItemId = ?`, rootID, novelBook)
+	if novelProg.CurrentTime != 25 || novelProg.UpdatedAt.Millis() != t2 {
+		t.Fatalf("novelBook progress = %+v (ms=%d), want currentTime=25 updatedAt=%d", novelProg, novelProg.UpdatedAt.Millis(), t2)
+	}
+}
+
+func TestTrackRangeEdgeCases(t *testing.T) {
+	e := newEnv(t)
+	id := e.startDirect(t, novelItem)
+	info, err := os.Stat(e.media)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := info.Size()
+	mux := http.NewServeMux()
+	e.Routes(mux)
+
+	cases := map[string]struct {
+		rangeHeader string
+		wantStatus  int
+		wantRange   string
+		wantLen     int
+	}{
+		"open-ended": {
+			rangeHeader: "bytes=100-",
+			wantStatus:  http.StatusPartialContent,
+			wantRange:   fmt.Sprintf("bytes 100-%d/%d", size-1, size),
+			wantLen:     int(size - 100),
+		},
+		"end-past-eof": {
+			rangeHeader: "bytes=100-99999999",
+			wantStatus:  http.StatusPartialContent,
+			wantRange:   fmt.Sprintf("bytes 100-%d/%d", size-1, size),
+			wantLen:     int(size - 100),
+		},
+		"suffix": {
+			rangeHeader: "bytes=-50",
+			wantStatus:  http.StatusPartialContent,
+			wantRange:   fmt.Sprintf("bytes %d-%d/%d", size-50, size-1, size),
+			wantLen:     50,
+		},
+		"start-at-eof": {
+			rangeHeader: fmt.Sprintf("bytes=%d-", size),
+			wantStatus:  http.StatusRequestedRangeNotSatisfiable,
+			wantRange:   fmt.Sprintf("bytes */%d", size),
+		},
+		"start-past-eof": {
+			rangeHeader: fmt.Sprintf("bytes=%d-", size+10),
+			wantStatus:  http.StatusRequestedRangeNotSatisfiable,
+			wantRange:   fmt.Sprintf("bytes */%d", size),
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/public/session/"+id+"/track/1", nil)
+			req.Header.Set("Range", tc.rangeHeader)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (Content-Range=%q)", rec.Code, tc.wantStatus, rec.Header().Get("Content-Range"))
+			}
+			if gotRange := rec.Header().Get("Content-Range"); gotRange != tc.wantRange {
+				t.Fatalf("Content-Range = %q, want %q", gotRange, tc.wantRange)
+			}
+			if tc.wantStatus == http.StatusPartialContent && rec.Body.Len() != tc.wantLen {
+				t.Fatalf("body len = %d, want %d", rec.Body.Len(), tc.wantLen)
+			}
+		})
+	}
 }

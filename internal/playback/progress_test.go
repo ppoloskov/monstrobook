@@ -122,3 +122,33 @@ func statusOf(err error) int {
 	httpx.Handler(func(http.ResponseWriter, *http.Request) error { return err }).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
 	return w.Code
 }
+
+func TestProgressCreatePreservesLastUpdate(t *testing.T) {
+	d := dbtest.Fixture(t)
+	p := NewProgress(d)
+	ctx := context.Background()
+	var row db.User
+	if err := d.Get(ctx, &row, `SELECT * FROM users WHERE id = ?`, rootID); err != nil {
+		t.Fatal(err)
+	}
+	root := auth.NewPrincipal(row)
+	const wantTS int64 = 1700000000000
+	var u Update
+	if err := json.Unmarshal([]byte(`{"libraryItemId":"`+novelItem+`","duration":45,"currentTime":12,"lastUpdate":1700000000000}`), &u); err != nil {
+		t.Fatal(err)
+	}
+	created, err := p.Apply(ctx, root, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.LastUpdate == nil || *created.LastUpdate != wantTS {
+		t.Fatalf("created.LastUpdate = %v, want %d", created.LastUpdate, wantTS)
+	}
+	var updatedAt db.Time
+	if err := d.Get(ctx, &updatedAt, `SELECT updatedAt FROM mediaProgresses WHERE id = ?`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if updatedAt.Millis() != wantTS {
+		t.Fatalf("stored updatedAt = %d, want %d", updatedAt.Millis(), wantTS)
+	}
+}

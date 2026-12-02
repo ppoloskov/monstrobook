@@ -52,6 +52,11 @@ rewrite (`git log 7051b3e5..HEAD`).
 ## Playback
 
 - Local-sync timestamps are numbers or numeric strings; other types read as 0.
+- Local-sync replays whose `updatedAt` is strictly older than an existing stored
+  session row with the same `id` are ignored (`progressSynced: false`) without
+  overwriting the stored session or progress, and initial `mediaProgress`
+  creation honors a provided `lastUpdate` timestamp so older offline sessions on
+  an unstarted item do not stamp `now` and block newer offline sessions.
 - HLS playback sends owner-user stream lifecycle events, incremental segment
   progress, and owner-user `stream_reset` events on nonzero seeks.
 - Failed transcodes remove output and detach HLS instead of remaining silently

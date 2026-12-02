@@ -230,7 +230,10 @@ func (p *Progress) ReadOne(ctx context.Context, userID, libraryItemID, episodeID
 }
 
 // newProgress is a row created by its first update. Creation never marks the row
-// finished by position and ignores lastUpdate (the row is stamped now).
+// finished by position, and preserves LastUpdate when provided (preventing an
+// older offline session on a previously-unstarted item from stamping now and
+// blocking subsequent newer offline sessions, an intentional improvement over
+// upstream User.js:800-824).
 func newProgress(userID string, t target, u Update) (db.MediaProgress, error) {
 	id, err := ids.New()
 	if err != nil {
@@ -250,6 +253,9 @@ func newProgress(userID string, t target, u Update) (db.MediaProgress, error) {
 	}
 	if u.CreatedAt != nil && *u.CreatedAt != 0 {
 		r.CreatedAt = db.FromMillis(*u.CreatedAt)
+	}
+	if u.LastUpdate != nil && *u.LastUpdate != 0 {
+		r.UpdatedAt = db.FromMillis(*u.LastUpdate)
 	}
 	if r.IsFinished {
 		r.FinishedAt = finishedAt(u.FinishedAt, now)

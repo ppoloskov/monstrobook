@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	defaultIdleTTL      = 30 * time.Minute
+	defaultIdleTTL      = 36 * time.Hour // upstream closes open playback sessions after 36h of inactivity (PlaybackSessionManager.js:490)
 	defaultReapInterval = 5 * time.Minute
 	maxLocalIDs         = 10000
 )
