@@ -164,6 +164,26 @@
       "go_expect": "2",
       "reason": "Go sets SameSite=Lax when clearing auth_method/refresh_token cookies on logout whereas Express res.clearCookie omits SameSite",
       "client_impact": "positive — consistent SameSite=Lax protection on auth cookies"
+    },
+    {
+      "id": "adj-socket-rss-feed-admin-only-listener",
+      "scope": "adjudication",
+      "surface": "socket",
+      "path_pattern": "listener:rss_feed_*",
+      "ts_expect": "1 events",
+      "go_expect": "0 events",
+      "reason": "v2.38.0 security hardening (30f2c8da) — Go scopes rss_feed_open and rss_feed_closed Socket.IO broadcasts to admins (ToAdmins) whereas pinned upstream v2.37.2 broadcasts them to all users",
+      "client_impact": "intentional security hardening — non-admin listeners do not receive admin RSS feed lifecycle events while admins still do"
+    },
+    {
+      "id": "adj-socket-rss-feed-admin-only-finisher",
+      "scope": "adjudication",
+      "surface": "socket",
+      "path_pattern": "finisher:rss_feed_*",
+      "ts_expect": "1 events",
+      "go_expect": "0 events",
+      "reason": "v2.38.0 security hardening (30f2c8da) — Go scopes rss_feed_open and rss_feed_closed Socket.IO broadcasts to admins (ToAdmins) whereas pinned upstream v2.37.2 broadcasts them to all users",
+      "client_impact": "intentional security hardening — non-admin listeners do not receive admin RSS feed lifecycle events while admins still do"
     }
   ]
 }

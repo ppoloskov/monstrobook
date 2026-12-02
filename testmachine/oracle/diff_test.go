@@ -759,3 +759,47 @@ func TestDefaultDivergencesHTTPHeaderRules(t *testing.T) {
 		})
 	}
 }
+
+func TestRSSFeedSocketAdminOnlyLedgerRule(t *testing.T) {
+	ledger := DefaultDivergences()
+	d := NewDiffer("", "", ledger)
+
+	cases := []struct {
+		name    string
+		finding Finding
+		wantAck bool
+	}{
+		{
+			name:    "listener rss_feed_open 0 events acknowledged",
+			finding: Finding{Step: "open-item-rss-feed", Surface: "socket", Path: "listener:rss_feed_open", TSValue: "1 events", GoValue: "0 events"},
+			wantAck: true,
+		},
+		{
+			name:    "finisher rss_feed_closed 0 events acknowledged",
+			finding: Finding{Step: "close-item-rss-feed", Surface: "socket", Path: "finisher:rss_feed_closed", TSValue: "1 events", GoValue: "0 events"},
+			wantAck: true,
+		},
+		{
+			name:    "root rss_feed_open missing not masked",
+			finding: Finding{Step: "open-item-rss-feed", Surface: "socket", Path: "root:rss_feed_open", TSValue: "1 events", GoValue: "0 events"},
+			wantAck: false,
+		},
+		{
+			name:    "listener rss_feed_open unexpected extra events not masked",
+			finding: Finding{Step: "open-item-rss-feed", Surface: "socket", Path: "listener:rss_feed_open", TSValue: "1 events", GoValue: "2 events"},
+			wantAck: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			unexp, ack := d.Filter([]Finding{tc.finding})
+			if tc.wantAck && (len(unexp) != 0 || len(ack) != 1) {
+				t.Fatalf("expected finding to be acknowledged, got unexp=%d ack=%d", len(unexp), len(ack))
+			}
+			if !tc.wantAck && (len(unexp) != 1 || len(ack) != 0) {
+				t.Fatalf("expected finding NOT to be acknowledged, got unexp=%d ack=%d", len(unexp), len(ack))
+			}
+		})
+	}
+}
