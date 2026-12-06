@@ -472,3 +472,22 @@ func TestSessionsListAndDelete(t *testing.T) {
 		t.Fatal("deleted a session twice")
 	}
 }
+
+func TestCleanupExpiredSessions(t *testing.T) {
+	s, d, mux := newService(t, nil)
+	mustExec(t, d, `DELETE FROM sessions`)
+	loginTokens(t, mux)
+	mustExec(t, d, `UPDATE sessions SET expiresAt = '2020-01-01 00:00:00.000 +00:00'`)
+	loginTokens(t, mux)
+
+	deleted, err := s.CleanupExpiredSessions(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want 1", deleted)
+	}
+	if remaining := count(t, d, `SELECT COUNT(*) FROM sessions`); remaining != 1 {
+		t.Fatalf("remaining = %d, want 1", remaining)
+	}
+}

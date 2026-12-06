@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 
 	"monstrobook/internal/admin"
@@ -158,8 +159,14 @@ func (rt *Runtime) build(getenv func(string) string, restore backup.Restore) (er
 // own registers a domain's Close; Close runs them in reverse order.
 func (rt *Runtime) own(closer func()) { rt.closers = append(rt.closers, closer) }
 
-// start begins the background work: scanner watchers and schedules.
+// start begins the background work: expired session cleanup, scanner watchers
+// and schedules.
 func (rt *Runtime) start(ctx context.Context) error {
+	if deleted, err := rt.auth.CleanupExpiredSessions(ctx); err != nil {
+		logging.Errorf("[Server] cleanup expired sessions: %v", err)
+	} else if deleted > 0 {
+		slog.Info("cleaned up expired sessions", "count", deleted)
+	}
 	if err := rt.scanner.Start(ctx); err != nil {
 		return fmt.Errorf("start scanner: %w", err)
 	}

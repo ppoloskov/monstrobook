@@ -141,5 +141,16 @@ func (s *Service) DeleteSession(ctx context.Context, userID, sessionID string) (
 	return n > 0, nil
 }
 
+// CleanupExpiredSessions deletes sessions whose expiresAt has passed, matching
+// upstream Database.cleanupExpiredSessions (Database.js:810, Session.js:41).
+func (s *Service) CleanupExpiredSessions(ctx context.Context) (int64, error) {
+	result, err := s.db.Exec(ctx, `DELETE FROM sessions WHERE expiresAt < ?`, db.Now())
+	if err != nil {
+		return 0, err
+	}
+	n, _ := result.RowsAffected() // sqlite always reports it
+	return n, nil
+}
+
 // expiredAt reports a deadline that has passed.
 func expiredAt(t db.Time) bool { return !t.After(time.Now()) }
