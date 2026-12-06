@@ -2,9 +2,12 @@ package db_test
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -297,4 +300,150 @@ func TestTriggerColumnsAreInsertOnly(t *testing.T) {
 	if err := d.Update(ctx, "libraryItems", item, "title"); err == nil {
 		t.Fatal("naming a trigger column must be an error")
 	}
+}
+
+// failingCommitConn simulates a driver whose Commit fails (e.g. SQLITE_BUSY)
+// while leaving the underlying SQLite transaction open on the connection.
+type failingCommitConn struct {
+	driver.Conn
+	failOnce *atomic.Bool
+	busyErr  error
+	inCommit chan struct{}
+	release  chan struct{}
+}
+
+func (c *failingCommitConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.Conn.(driver.ConnBeginTx).BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &failingCommitTx{Tx: tx, conn: c}, nil
+}
+
+func (c *failingCommitConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+}
+
+func (c *failingCommitConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+
+type failingCommitTx struct {
+	driver.Tx
+	conn *failingCommitConn
+}
+
+func (t *failingCommitTx) Commit() error {
+	if t.conn.failOnce.CompareAndSwap(true, false) {
+		if t.conn.inCommit != nil {
+			close(t.conn.inCommit)
+			<-t.conn.release
+		}
+		// Return an error WITHOUT committing or rolling back the SQLite tx.
+		return t.conn.busyErr
+	}
+	return t.Tx.Commit()
+}
+
+func TestTxRecoversFromPoisonedCommit(t *testing.T) {
+	path := createdCopy(t)
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	busyErr := errors.New("database is locked (5) (SQLITE_BUSY)")
+	inCommit := make(chan struct{})
+	release := make(chan struct{})
+	var connects atomic.Int32
+
+	d, err := db.ConnectWrapped(path, func(c driver.Conn) driver.Conn {
+		connects.Add(1)
+		return &failingCommitConn{
+			Conn:     c,
+			failOnce: &failOnce,
+			busyErr:  busyErr,
+			inCommit: inCommit,
+			release:  release,
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	ctx := context.Background()
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- d.Tx(ctx, func(ctx context.Context) error {
+			return d.Insert(ctx, "authors", newAuthor("a-failed", "Failed"))
+		})
+	}()
+
+	// Wait until the first Tx is inside Commit, then queue a second Tx on the
+	// single-connection pool so database/sql would hand the connection directly
+	// to the waiter if IsValid did not evict it first.
+	<-inCommit
+	waiterDone := make(chan error, 1)
+	go func() {
+		waiterDone <- d.Tx(ctx, func(ctx context.Context) error {
+			return d.Insert(ctx, "authors", newAuthor("a-ok", "Recovered"))
+		})
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+
+	if err := <-firstDone; !errors.Is(err, busyErr) {
+		t.Fatalf("first Tx err = %v, want %v", err, busyErr)
+	}
+	if err := <-waiterDone; err != nil {
+		t.Fatalf("queued Tx after failed Commit failed: %v", err)
+	}
+	if connects.Load() < 2 {
+		t.Fatalf("expected poisoned connection to be replaced, connects = %d", connects.Load())
+	}
+	if n := countAuthors(t, ctx, d); n != 1 {
+		t.Fatalf("authors = %d, want 1 (uncommitted row rolled back, recovered row persisted)", n)
+	}
+	var fk int
+	if err := d.Get(ctx, &fk, "PRAGMA foreign_keys"); err != nil || fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys on replacement conn = %d, err = %v", fk, err)
+	}
+}
+
+func TestQueryCancelDoesNotLockSubsequentTx(t *testing.T) {
+	d := dbtest.New(t)
+	ctx := context.Background()
+	for i := range 25 {
+		id := fmt.Sprintf("a-%02d", i)
+		if err := d.Insert(ctx, "authors", newAuthor(id, "Author "+id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Repeatedly cancel SELECT queries at tight random intervals while running
+	// write transactions on the single-connection DB; leaked unfinalized
+	// statements would block COMMIT with SQLITE_BUSY.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 80 {
+			qctx, cancel := context.WithCancel(ctx)
+			go func(delay time.Duration) {
+				time.Sleep(delay)
+				cancel()
+			}(time.Duration(i%7) * 50 * time.Microsecond)
+			var name *string
+			_ = d.Get(qctx, &name, "SELECT name FROM authors WHERE id = ?", "a-00")
+			cancel()
+		}
+	}()
+
+	for i := range 20 {
+		id := fmt.Sprintf("w-%02d", i)
+		if err := d.Tx(ctx, func(ctx context.Context) error {
+			return d.Insert(ctx, "authors", newAuthor(id, "Writer "+id))
+		}); err != nil {
+			t.Fatalf("write Tx %d failed after query cancellations: %v", i, err)
+		}
+	}
+	wg.Wait()
 }

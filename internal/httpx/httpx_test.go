@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -82,6 +83,34 @@ func TestHandlerErrorsIs(t *testing.T) {
 	if err := Internal("x", cause); !errors.Is(err, cause) {
 		t.Fatal("Internal does not unwrap to its cause")
 	}
+}
+
+func TestHandlerClientCanceledNotLoggedAsError(t *testing.T) {
+	t.Run("client disconnected", func(t *testing.T) {
+		logs := captureLog(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest("GET", "/api/items/1/cover", nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		Handler(func(w http.ResponseWriter, r *http.Request) error {
+			return Internal("database read failed", context.Canceled)
+		}).ServeHTTP(rec, req)
+		if logs.Len() != 0 {
+			t.Fatalf("unexpected error log for canceled client: %q", logs.String())
+		}
+	})
+
+	t.Run("server-side cancel with live client still logs 500", func(t *testing.T) {
+		logs := captureLog(t)
+		req := httptest.NewRequest("GET", "/api/items/1/cover", nil)
+		rec := httptest.NewRecorder()
+		Handler(func(w http.ResponseWriter, r *http.Request) error {
+			return context.Canceled
+		}).ServeHTTP(rec, req)
+		if rec.Code != 500 || !strings.Contains(logs.String(), "request failed") {
+			t.Fatalf("status=%d logs=%q", rec.Code, logs.String())
+		}
+	})
 }
 
 func TestTextAndStatus(t *testing.T) {

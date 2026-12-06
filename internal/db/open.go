@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"time"
 
 	"monstrobook/internal/version"
@@ -74,15 +75,7 @@ func connect(path string, wrap func(driver.Conn) driver.Conn) (*DB, error) {
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(1)")
 	u.RawQuery = q.Encode()
-	var sqlDB *sql.DB
-	if wrap == nil {
-		var err error
-		if sqlDB, err = sql.Open("sqlite", u.String()); err != nil {
-			return nil, fmt.Errorf("db: open database: %w", err)
-		}
-	} else {
-		sqlDB = sql.OpenDB(wrappedConnector{dsn: u.String(), wrap: wrap})
-	}
+	sqlDB := sql.OpenDB(sqliteConnector{dsn: u.String(), wrap: wrap})
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 	if err := sqlDB.Ping(); err != nil {
@@ -100,21 +93,137 @@ func connect(path string, wrap func(driver.Conn) driver.Conn) (*DB, error) {
 	return newDB(sqlDB), nil
 }
 
-// wrappedConnector opens SQLite connections and passes each through wrap.
-type wrappedConnector struct {
+// sqliteConnector opens SQLite connections wrapped in guardedConn (and an
+// optional test wrapper) so a failed transaction never leaves a poisoned
+// connection in the single-connection pool.
+type sqliteConnector struct {
 	dsn  string
 	wrap func(driver.Conn) driver.Conn
 }
 
-func (c wrappedConnector) Connect(context.Context) (driver.Conn, error) {
+func (c sqliteConnector) Connect(context.Context) (driver.Conn, error) {
 	conn, err := (&sqlite.Driver{}).Open(c.dsn)
 	if err != nil {
 		return nil, err
 	}
-	return c.wrap(conn), nil
+	if c.wrap != nil {
+		conn = c.wrap(conn)
+	}
+	return &guardedConn{Conn: conn}, nil
 }
 
-func (c wrappedConnector) Driver() driver.Driver { return &sqlite.Driver{} }
+func (c sqliteConnector) Driver() driver.Driver { return &sqlite.Driver{} }
+
+// guardedConn wraps a SQLite driver.Conn so that any failed Begin, Commit, or
+// Rollback marks the connection invalid. database/sql checks IsValid inside
+// putConn before returning the connection to the pool or handing it to a
+// waiting goroutine, so a connection left inside an open SQLite transaction is
+// closed and replaced immediately instead of wedging the pool.
+type guardedConn struct {
+	driver.Conn
+	poisoned atomic.Bool
+}
+
+var (
+	_ driver.Conn               = (*guardedConn)(nil)
+	_ driver.ConnBeginTx        = (*guardedConn)(nil)
+	_ driver.ConnPrepareContext = (*guardedConn)(nil)
+	_ driver.ExecerContext      = (*guardedConn)(nil)
+	_ driver.QueryerContext     = (*guardedConn)(nil)
+	_ driver.Pinger             = (*guardedConn)(nil)
+	_ driver.SessionResetter    = (*guardedConn)(nil)
+	_ driver.Validator          = (*guardedConn)(nil)
+)
+
+func (g *guardedConn) IsValid() bool {
+	if g.poisoned.Load() {
+		return false
+	}
+	if v, ok := g.Conn.(driver.Validator); ok {
+		return v.IsValid()
+	}
+	return true
+}
+
+func (g *guardedConn) ResetSession(ctx context.Context) error {
+	if g.poisoned.Load() {
+		return driver.ErrBadConn
+	}
+	if r, ok := g.Conn.(driver.SessionResetter); ok {
+		return r.ResetSession(ctx)
+	}
+	return nil
+}
+
+func (g *guardedConn) Begin() (driver.Tx, error) {
+	return g.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (g *guardedConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	var (
+		tx  driver.Tx
+		err error
+	)
+	if bt, ok := g.Conn.(driver.ConnBeginTx); ok {
+		tx, err = bt.BeginTx(ctx, opts)
+	} else {
+		tx, err = g.Conn.Begin() //nolint:staticcheck // fallback for driver.Conn test wrappers without ConnBeginTx
+	}
+	if err != nil {
+		g.poisoned.Store(true)
+		return nil, err
+	}
+	return &guardedTx{tx: tx, conn: g}, nil
+}
+
+func (g *guardedConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	if pc, ok := g.Conn.(driver.ConnPrepareContext); ok {
+		return pc.PrepareContext(ctx, query)
+	}
+	return g.Conn.Prepare(query)
+}
+
+func (g *guardedConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if ec, ok := g.Conn.(driver.ExecerContext); ok {
+		return ec.ExecContext(ctx, query, args)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (g *guardedConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if qc, ok := g.Conn.(driver.QueryerContext); ok {
+		return qc.QueryContext(ctx, query, args)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (g *guardedConn) Ping(ctx context.Context) error {
+	if p, ok := g.Conn.(driver.Pinger); ok {
+		return p.Ping(ctx)
+	}
+	return nil
+}
+
+type guardedTx struct {
+	tx   driver.Tx
+	conn *guardedConn
+}
+
+func (t *guardedTx) Commit() error {
+	if err := t.tx.Commit(); err != nil {
+		t.conn.poisoned.Store(true)
+		return err
+	}
+	return nil
+}
+
+func (t *guardedTx) Rollback() error {
+	if err := t.tx.Rollback(); err != nil {
+		t.conn.poisoned.Store(true)
+		return err
+	}
+	return nil
+}
 
 // Open opens an existing database and checks that it is usable: the migration
 // state is the pinned release and every column of every row struct exists

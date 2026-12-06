@@ -277,7 +277,7 @@ func (h *Handler) create(ctx context.Context) (Backup, error) {
 // contents included, through its own connection so the server's single
 // connection is not blocked meanwhile.
 func vacuumInto(ctx context.Context, dbPath, dest string) error {
-	conn, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro")
+	conn, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return err
 	}
