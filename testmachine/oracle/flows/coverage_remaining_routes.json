@@ -194,7 +194,7 @@
     {"name": "get-fixture-playlist", "method": "GET", "path": "/api/playlists/{{playlist}}", "role": "listener", "expect_status": 200},
     {"name": "list-all-collections", "method": "GET", "path": "/api/collections", "role": "root", "expect_status": 200},
     {"name": "me-all-progress", "method": "GET", "path": "/api/me/progress", "role": "listener", "expect_status": 200},
-    {"name": "items-batch-scan", "method": "POST", "path": "/api/items/batch/scan", "role": "root", "body": {"libraryItemIds": ["{{saga1}}"]}, "expect_status": 200},
+    {"name": "items-batch-scan", "method": "POST", "path": "/api/items/batch/scan", "role": "root", "body": {"libraryItemIds": ["{{saga1}}"]}, "expect_status": 200, "settle_ms": 500},
     {"name": "saga2-add-temp-series", "method": "PATCH", "path": "/api/items/{{saga2}}/media", "role": "root", "body": {"metadata": {"series": [{"name": "Oracle Brand New Series", "sequence": "1"}]}}, "expect_status": 200, "check_sockets": true},
     {"name": "saga2-clear-temp-series", "method": "PATCH", "path": "/api/items/{{saga2}}/media", "role": "root", "body": {"metadata": {"series": []}}, "expect_status": 200, "check_sockets": true},
     {

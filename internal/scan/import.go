@@ -351,7 +351,7 @@ func (s *Scanner) extractEmbeddedCover(ctx context.Context, p *plan) string {
 		slog.Warn("create embedded cover dir failed", "dir", coverDir, "error", err)
 		return ""
 	}
-	if err := media.Run(ctx, "-y", "-i", audioPath, "-map", "0:v:0", "-frames:v", "1", coverPath); err != nil {
+	if err := media.ExtractCover(ctx, audioPath, coverPath); err != nil {
 		slog.Debug("extract embedded cover failed", "audio", audioPath, "cover", coverPath, "error", err)
 		return ""
 	}

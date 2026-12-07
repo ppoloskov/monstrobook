@@ -184,6 +184,33 @@
       "go_expect": "0 events",
       "reason": "v2.38.0 security hardening (30f2c8da) — Go scopes rss_feed_open and rss_feed_closed Socket.IO broadcasts to admins (ToAdmins) whereas pinned upstream v2.37.2 broadcasts them to all users",
       "client_impact": "intentional security hardening — non-admin listeners do not receive admin RSS feed lifecycle events while admins still do"
+    },
+    {
+      "id": "adj-embedded-cover-lossless",
+      "scope": "adjudication",
+      "surface": "http",
+      "step_pattern": "gap-embedded-cover",
+      "path_pattern": "body",
+      "reason": "Go extracts embedded cover art bytes losslessly in native Go instead of re-encoding through ffmpeg, avoiding an ffmpeg spawn and preserving original JPEG quality",
+      "client_impact": "positive — lossless embedded cover extraction (both sides return a valid image/jpeg)"
+    },
+    {
+      "id": "adj-native-cover-resize-bytes",
+      "scope": "adjudication",
+      "surface": "http",
+      "step_pattern": "*-cover-*",
+      "path_pattern": "body",
+      "reason": "Go resizes JPEG/PNG covers natively using Go stdlib image/jpeg and image/png instead of spawning ffmpeg; compressed bytes differ from ffmpeg's encoder while dimensions and MIME type match",
+      "client_impact": "positive — avoids per-thumbnail ffmpeg spawns while returning valid resized JPEG/PNG images"
+    },
+    {
+      "id": "adj-native-author-image-resize-bytes",
+      "scope": "adjudication",
+      "surface": "http",
+      "step_pattern": "*-image-*",
+      "path_pattern": "body",
+      "reason": "Go resizes JPEG/PNG author images natively using Go stdlib image/jpeg and image/png instead of spawning ffmpeg; compressed bytes differ from ffmpeg's encoder while dimensions and MIME type match",
+      "client_impact": "positive — avoids per-thumbnail ffmpeg spawns while returning valid resized JPEG/PNG images"
     }
   ]
 }

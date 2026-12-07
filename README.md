@@ -103,6 +103,17 @@ Measured side by side in identical `linux/arm64` containers (**4 CPUs / 2 GB RAM
 | **Config Disk (`/config`, DB + indexes)** | 162.6 MB | 166.5 MB | **166.8 MB** |
 | **Container Image (`linux/arm64`)** | 128.0 MB | 131.5 MB | **12.1 MB** *(server-only; ~80 MB full image w/ ffmpeg + UI)* |
 
+### Library Scanning (Native Go vs. `ffprobe` / `ffmpeg`, SMB over Wi-Fi)
+
+Measured on 12 real audiobook author folders (`16` books, `50` M4B/MP3 tracks, `777` chapters, ~300 hours of audio) over an SMB/Wi-Fi mount:
+
+| Operation | `ffprobe` / `ffmpeg` | **Native Go** | Speedup | Parity |
+|---|---:|---:|---:|---|
+| **Full Library Scan** | 9.61 s | **0.64 s** | **14.9× faster** | 16/16 books, 50/50 tracks, 777/777 chapters, 0.00 s duration diff |
+| **Cover Resize (`16` covers, `width=400`, JPEG)** | 1.38 s | **1.10 s** | **1.26× faster** | Zero `ffmpeg` spawns |
+
+> **Native media handling:** Monstrobook uses seek-based pure-Go parsers for MP4/M4B/M4A, MP3, FLAC, and Ogg (Opus & Vorbis) audio probing and embedded cover extraction, plus a pure-Go JPEG/PNG image resizer — avoiding `ffprobe`/`ffmpeg` process spawns while falling back to `ffprobe`/`ffmpeg` automatically for unsupported/exotic formats or WebP encoding. Set `MONSTRO_FORCE_FFMPEG=1` to force external `ffprobe`/`ffmpeg` for A/B testing.
+
 > **SQLite tuning & rollback note:** Monstrobook enables `WAL` mode with a 4-connection read pool + 1-connection write pool and creates 25 non-breaking `idx_monstro_*` indexes on startup. On clean shutdown it checkpoints (`wal_checkpoint(TRUNCATE)`) and restores `DELETE` journal mode so upstream v2.37.2/v2.38.0 can reopen `/config/absdatabase.sqlite` directly. Set `SQLITE_JOURNAL_MODE=DELETE` if `/config` resides on an NFSv3 share without WAL locking.
 
 ## Repository Layout

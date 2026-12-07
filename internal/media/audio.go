@@ -76,9 +76,16 @@ type AudioProbe struct {
 	DiscNumFromMeta  *int64
 }
 
-// ProbeAudio runs ffprobe on path and extracts its audio stream metadata,
-// chapters, and tags. It returns (nil, nil) when the file has no audio stream.
+// ProbeAudio probes path and extracts its audio stream metadata, chapters, and
+// tags. It uses pure-Go seek-based parsers for MP4/M4B, MP3, FLAC, and Ogg
+// (Opus/Vorbis) and falls back to ffprobe for other formats or malformed files.
+// It returns (nil, nil) when the file has no audio stream.
 func ProbeAudio(ctx context.Context, path string) (*AudioProbe, error) {
+	if !forceExternalMedia() {
+		if probed, ok := probeNative(path); ok {
+			return probed, nil
+		}
+	}
 	info, err := Probe(ctx, path)
 	if err != nil {
 		return nil, err

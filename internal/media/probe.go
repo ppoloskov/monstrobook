@@ -166,6 +166,20 @@ func FFmpegAvailable() bool {
 
 // ResizeImage is ffmpegHelpers.resizeImage: scale to width/height, with -1
 // preserving the aspect ratio; the output extension selects the muxer.
+// JPEG and PNG outputs are resized natively in Go; other formats fall back to ffmpeg.
 func ResizeImage(ctx context.Context, input, output string, width, height int) error {
+	if !forceExternalMedia() && resizeImageNative(input, output, width, height) {
+		return nil
+	}
 	return Run(ctx, "-y", "-i", input, "-vf", fmt.Sprintf("scale=%d:%d", width, height), output)
+}
+
+// ExtractCover extracts embedded cover art from audioPath to coverPath using
+// pure-Go parsers when the embedded image format matches coverPath's extension,
+// falling back to ffmpeg otherwise.
+func ExtractCover(ctx context.Context, audioPath, coverPath string) error {
+	if !forceExternalMedia() && extractCoverNative(audioPath, coverPath) {
+		return nil
+	}
+	return Run(ctx, "-y", "-i", audioPath, "-map", "0:v:0", "-frames:v", "1", coverPath)
 }

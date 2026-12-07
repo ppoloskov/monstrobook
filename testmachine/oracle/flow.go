@@ -213,6 +213,8 @@ func runFlowStep(t *testing.T, tw *Twin, step Step, tsVars, goVars map[string]st
 		tsEvents := tw.WatchTS.Since(tsMark, settle)
 		goEvents := tw.WatchGo.Since(goMark, settle)
 		findings = append(findings, tw.Diff.DiffSockets(step.Name, tsEvents, goEvents)...)
+	} else if step.SettleMs > 0 {
+		time.Sleep(time.Duration(step.SettleMs) * time.Millisecond)
 	}
 	if step.CheckStubs && tw.Stubs != nil {
 		findings = append(findings, tw.Diff.DiffStubs(step.Name, tw.Stubs.Calls("ts"), tw.Stubs.Calls("go"))...)
