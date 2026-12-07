@@ -272,6 +272,12 @@ func (d *DB) Close() error {
 	return errors.Join(errs...)
 }
 
+// compatibleMigrationVersion reports whether a migrationsMeta version matches
+// the pinned schema (v2.37.2 and v2.38.0 share the exact same SQLite schema).
+func compatibleMigrationVersion(v string) bool {
+	return v == version.Server || v == "2.37.2"
+}
+
 func (d *DB) validate(ctx context.Context) error {
 	var current, maxVersion string
 	if err := d.Get(ctx, &current, "SELECT value FROM migrationsMeta WHERE key = 'version' LIMIT 1"); err != nil {
@@ -280,7 +286,7 @@ func (d *DB) validate(ctx context.Context) error {
 	if err := d.Get(ctx, &maxVersion, "SELECT value FROM migrationsMeta WHERE key = 'maxVersion' LIMIT 1"); err != nil {
 		return fmt.Errorf("%w: read migrationsMeta maxVersion: %v", ErrSchema, err)
 	}
-	if current != version.Server || maxVersion != version.Server {
+	if !compatibleMigrationVersion(current) || !compatibleMigrationVersion(maxVersion) {
 		return fmt.Errorf("%w: migration state is %q/%q; pinned baseline is %s", ErrSchema, current, maxVersion, version.Server)
 	}
 	for _, t := range tableRows {

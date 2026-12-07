@@ -283,7 +283,10 @@ func orderSQL(sortBy, filter string, desc, ignorePrefix, podcast bool, user *aut
 		args = append(args, seriesID)
 	}
 	if len(terms) == 0 {
-		if podcast || filter == "feed-open" {
+		if filter == "feed-open" {
+			return " ORDER BY f.rowid", nil, nil
+		}
+		if podcast {
 			return "", nil, nil
 		}
 		// Without a sort key, upstream (after ANALYZE on startup, Database.js:203)

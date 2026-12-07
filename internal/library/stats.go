@@ -161,12 +161,17 @@ func (h *Handler) bookStatsOf(ctx context.Context, id string) (BookStats, error)
 			stats.TotalItems += int64(len(rows))
 			for _, r := range rows {
 				stats.TotalSize += db.Val(r.Size)
-				stats.TotalDuration += db.Val(r.Duration)
 				stats.NumAudioTracks += int64(countJSONArray(r.AudioFiles))
 				longest = append(longest, longestItem{ID: r.ID, Title: r.Title, Duration: r.Duration})
 				largest = append(largest, largestItem{ID: r.ID, Title: r.Title, Size: r.Size})
 				addBookGenres(genreCounts, r.Genres)
 			}
+		}
+
+		// Sum duration in SQLite (via idx_monstro_books_duration_id) so float
+		// rounding matches SQLite's SUM() bit-for-bit.
+		if err := h.db.Get(ctx, &stats.TotalDuration, `SELECT COALESCE(SUM(b.duration), 0) FROM libraryItems li JOIN books b ON b.id = li.mediaId WHERE li.libraryId = ?`, id); err != nil {
+			return err
 		}
 
 		if err := h.db.Get(ctx, &books.TotalAuthors, `SELECT COUNT(*) FROM authors WHERE libraryId = ?`, id); err != nil {

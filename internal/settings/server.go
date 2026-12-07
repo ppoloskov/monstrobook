@@ -11,7 +11,7 @@ import (
 // v2.37.2 database init). Version and build number are those of the pinned
 // upstream release, which the database is compatible with.
 const (
-	defaultVersion     = "2.37.2"
+	defaultVersion     = "2.38.0"
 	defaultBuildNumber = 1
 	defaultLogLevel    = 2 // upstream LogLevel.INFO
 )

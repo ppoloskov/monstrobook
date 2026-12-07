@@ -29,18 +29,18 @@ jobs:
           nix develop --command bash -euo pipefail -c '
             node --test testmachine/scripts/verify-coverage.test.mjs
           '
-      - name: Fetch pinned upstream TS v2.37.2
+      - name: Fetch pinned upstream TS v2.38.0
         uses: actions/checkout@v4
         with:
           repository: advplyr/audiobookshelf
-          ref: edb1f7efc92ecacdef51aafb4d9d5054ce10604f
+          ref: 1430c9fc642d586ff91c8d4cbed20aab2c47e473
           path: .oracle-upstream
       - name: Install upstream dependencies
         run: |
           nix develop --command bash -euo pipefail -c '
             npm ci --prefix .oracle-upstream
           '
-      - name: Twin-Server Differential Oracle (TS v2.37.2 vs Go + bidirectional rollback)
+      - name: Twin-Server Differential Oracle (TS v2.38.0 vs Go + bidirectional rollback)
         run: |
           nix develop --command bash -euo pipefail -c '
             make ORACLE_NODE_CMD=node ORACLE_ARGS="--min-v8-pct 75 --min-route-pct 95" verify

@@ -99,7 +99,7 @@ type container[R, V any] struct {
 	libraryID      func(R) string
 	metaPtrs       func(*R) (name, desc **string, updatedAt *db.Time)
 	viewOf         func(context.Context, *auth.Principal, R) (V, error)
-	emit           func(V, string)
+	emit           func(string, V, string)
 }
 
 func (c container[R, V]) open(ctx context.Context, user *auth.Principal, id string, op listOp) (R, error) {
@@ -145,7 +145,7 @@ func (c container[R, V]) finish(w http.ResponseWriter, r *http.Request, user *au
 		adjust(r.Context(), &view)
 	}
 	if event != "" {
-		c.emit(view, event)
+		c.emit(user.ID, view, event)
 	}
 	return httpx.JSON(w, r, view)
 }
@@ -221,7 +221,7 @@ func (c container[R, V]) remove(w http.ResponseWriter, r *http.Request, user *au
 	if afterDelete != nil {
 		afterDelete()
 	}
-	c.emit(view, c.kind+"_removed")
+	c.emit(user.ID, view, c.kind+"_removed")
 	return httpx.Status(w, http.StatusOK)
 }
 

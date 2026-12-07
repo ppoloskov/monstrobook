@@ -229,7 +229,7 @@ func TestCollectionDeleteRemovesEntriesKeepsBooks(t *testing.T) {
 		t.Fatal("deleting a collection deleted books")
 	}
 	ev := r.take()
-	if len(ev) != 1 || ev[0].event != "collection_removed" || ev[0].audience != events.AllUsers {
+	if len(ev) != 1 || ev[0].event != "collection_removed" || ev[0].audience != "owner" {
 		t.Fatalf("events %+v", ev)
 	}
 	// The hub filters by libraryId, which only a generic object exposes.

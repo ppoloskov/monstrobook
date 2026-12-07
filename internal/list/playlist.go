@@ -98,7 +98,7 @@ func (h *Handler) playlistSpec() container[db.Playlist, playlistView] {
 		libraryID: func(r db.Playlist) string { return db.Val(r.LibraryID) },
 		metaPtrs:  func(r *db.Playlist) (**string, **string, *db.Time) { return &r.Name, &r.Description, &r.UpdatedAt },
 		viewOf:    h.playlistViewOf,
-		emit:      func(v playlistView, ev string) { h.emit.ToUser(v.UserID, ev, v) },
+		emit:      func(_ string, v playlistView, ev string) { h.emit.ToUser(v.UserID, ev, v) },
 	}
 }
 
