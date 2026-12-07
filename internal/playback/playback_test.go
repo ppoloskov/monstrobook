@@ -342,15 +342,18 @@ func TestDeviceDescriptionAndPodcastLocalSessionNulls(t *testing.T) {
 		t.Fatalf("deviceDescription = %q, want %q", ev.DeviceDescription, "null null / null")
 	}
 
-	// Admin closing another user's session emits user_stream_update with null session when admin has none.
+	// Admin closing another user's session emits user_stream_update for the session owner.
 	e.expect(t, 200, rootID, "POST", "/api/session/"+id+"/close", `{}`)
 	raw, _ = json.Marshal(e.payload["user_stream_update"])
 	var closeAnnounce map[string]any
 	if err := json.Unmarshal(raw, &closeAnnounce); err != nil {
 		t.Fatal(err)
 	}
-	if sess, ok := closeAnnounce["session"]; !ok || sess != nil {
-		t.Fatalf("admin closing listener session emitted session = %v, want explicit null", sess)
+	if closeAnnounce["id"] != listenerID {
+		t.Fatalf("admin closing listener session emitted user id = %v, want %s", closeAnnounce["id"], listenerID)
+	}
+	if sess, _ := closeAnnounce["session"].(map[string]any); sess == nil || sess["id"] != id {
+		t.Fatalf("admin closing listener session emitted session = %v, want %s", closeAnnounce["session"], id)
 	}
 
 	// Local podcast episode session without displayTitle/displayAuthor uses libraryItem.title and NULL displayAuthor.
@@ -1186,5 +1189,42 @@ func TestTrackRangeEdgeCases(t *testing.T) {
 				t.Fatalf("body len = %d, want %d", rec.Body.Len(), tc.wantLen)
 			}
 		})
+	}
+}
+
+func TestAdminCloseSessionEmitsOwnerStreamUpdate(t *testing.T) {
+	e := newEnv(t)
+	listenerSessionID := e.startDirect(t, novelItem)
+	// Admin also opens a separate session to ensure admin's user/session is not emitted.
+	w := e.expect(t, 200, rootID, "POST", "/api/items/"+sagaItem+"/play", `{"forceDirectPlay":true,"mediaPlayer":"test"}`)
+	adminSessionID, _ := decode(t, w)["id"].(string)
+	if adminSessionID == "" || adminSessionID == listenerSessionID {
+		t.Fatalf("unexpected admin session id %q", adminSessionID)
+	}
+
+	e.expect(t, 200, rootID, "POST", "/api/session/"+listenerSessionID+"/close", `{}`)
+	e.mu.Lock()
+	raw, err := json.Marshal(e.payload["user_stream_update"])
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var announced struct {
+		ID       string `json:"id"`
+		Username string `json:"username"`
+		Type     string `json:"type"`
+		Session  *struct {
+			ID     string `json:"id"`
+			UserID string `json:"userId"`
+		} `json:"session"`
+	}
+	if err := json.Unmarshal(raw, &announced); err != nil {
+		t.Fatal(err)
+	}
+	if announced.ID != listenerID || announced.Type != "user" {
+		t.Fatalf("user_stream_update user = %+v, want listener %s", announced, listenerID)
+	}
+	if announced.Session == nil || announced.Session.ID != listenerSessionID || announced.Session.UserID != listenerID {
+		t.Fatalf("user_stream_update session = %+v, want %s for %s", announced.Session, listenerSessionID, listenerID)
 	}
 }

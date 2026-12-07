@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	stdmail "net/mail"
+	"net/smtp"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"monstrobook/internal/auth"
 	"monstrobook/internal/db"
@@ -425,5 +427,108 @@ func parseAttachment(t *testing.T, raw string) (string, string) {
 			t.Fatal(err)
 		}
 		return part.FileName(), string(data)
+	}
+}
+
+func TestSendAuthLoginNegotiation(t *testing.T) {
+	smtpSrv := newFakeSMTP(t)
+	smtpSrv.user, smtpSrv.pass = "mailer", "s3cret"
+	smtpSrv.authMechs = "LOGIN"
+	host, port := smtpSrv.addr()
+	s := server{Host: host, Port: port, VerifyTLS: true, User: "mailer", Pass: "s3cret"}
+	m := message{From: "abs@example.test", To: "reader@example.test", Subject: "Login", Body: "hello"}
+
+	if err := send(context.Background(), s, m); err != nil {
+		t.Fatalf("AUTH LOGIN send: %v", err)
+	}
+	if got := smtpSrv.lastAuth(); got != "LOGIN" {
+		t.Fatalf("auth used = %q, want LOGIN", got)
+	}
+	if got := smtpSrv.received(); len(got) != 1 || got[0].To != "reader@example.test" {
+		t.Fatalf("delivered = %+v", got)
+	}
+
+	// Wrong password fails as connectError.
+	s.Pass = "wrong"
+	var connect *connectError
+	if err := send(context.Background(), s, m); !errors.As(err, &connect) {
+		t.Fatalf("bad AUTH LOGIN credentials: %v", err)
+	}
+
+	// When both PLAIN and LOGIN are advertised, PLAIN is preferred.
+	s.Pass = "s3cret"
+	smtpSrv.authMechs = "LOGIN PLAIN"
+	if err := send(context.Background(), s, m); err != nil {
+		t.Fatalf("AUTH PLAIN+LOGIN send: %v", err)
+	}
+	if got := smtpSrv.lastAuth(); got != "PLAIN" {
+		t.Fatalf("auth used = %q, want PLAIN", got)
+	}
+
+	// Non-TLS non-localhost refuses AUTH LOGIN.
+	auth := &loginAuth{user: "mailer", pass: "s3cret", host: "smtp.example.test"}
+	if _, _, err := auth.Start(&smtp.ServerInfo{Name: "smtp.example.test", TLS: false}); err == nil {
+		t.Fatal("expected unencrypted connection error for non-localhost")
+	}
+}
+
+type errAfterReader struct {
+	remaining string
+	err       error
+}
+
+func (r *errAfterReader) Read(p []byte) (int, error) {
+	if len(r.remaining) > 0 {
+		n := copy(p, r.remaining)
+		r.remaining = r.remaining[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestSendMidStreamErrorAbortsWithoutDotTerminator(t *testing.T) {
+	smtpSrv := newFakeSMTP(t)
+	host, port := smtpSrv.addr()
+	s := server{Host: host, Port: port, VerifyTLS: true}
+	readErr := errors.New("disk read failure")
+	m := message{
+		From:       "abs@example.test",
+		To:         "reader@example.test",
+		Subject:    "Broken stream",
+		AttachName: "book.epub",
+		attach:     &errAfterReader{remaining: "partial epub content before failure", err: readErr},
+	}
+	err := send(context.Background(), s, m)
+	if !errors.Is(err, readErr) {
+		t.Fatalf("send error = %v, want %v", err, readErr)
+	}
+	if got := smtpSrv.received(); len(got) != 0 {
+		t.Fatalf("server committed truncated message: %+v", got)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		started, aborted := smtpSrv.dataStats()
+		if started == 1 && aborted == 1 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	started, aborted := smtpSrv.dataStats()
+	t.Fatalf("DATA stats = started:%d aborted:%d, want started:1 aborted:1", started, aborted)
+}
+
+func TestSendOpensAttachmentBeforeDialing(t *testing.T) {
+	s := server{Host: "does-not-exist.invalid", Port: 25}
+	m := message{
+		From:       "abs@example.test",
+		To:         "reader@example.test",
+		Subject:    "Missing file",
+		AttachPath: filepath.Join(t.TempDir(), "missing.epub"),
+		AttachName: "missing.epub",
+	}
+	var connect *connectError
+	err := send(context.Background(), s, m)
+	if err == nil || errors.As(err, &connect) {
+		t.Fatalf("missing attachment error = %v, want non-connect open error before dialing", err)
 	}
 }

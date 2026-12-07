@@ -265,8 +265,21 @@ func (h *Handler) closeSession(w http.ResponseWriter, r *http.Request, user *aut
 	if err != nil {
 		return err
 	}
+	owner := user
+	if s.UserID != user.ID {
+		var row db.User
+		if err := h.db.Get(r.Context(), &row, `SELECT * FROM users WHERE id = ?`, s.UserID); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("load session owner %s: %w", s.UserID, err)
+			}
+			// Fallback if the user row was deleted while the session was open.
+			owner = &auth.Principal{User: db.User{ID: s.UserID}}
+		} else {
+			owner = auth.NewPrincipal(row)
+		}
+	}
 	// Upstream emits user_stream_update before removing the session from memory.
-	h.emit.ToAdmins("user_stream_update", onlineUserOf(user, h.userStreamSession(user.ID)))
+	h.emit.ToAdmins("user_stream_update", onlineUserOf(owner, h.userStreamSession(s.UserID)))
 	h.emit.ToUser(s.UserID, "user_session_closed", s.ID)
 	h.remove(s.ID)
 	return ok(w)

@@ -45,7 +45,8 @@ type message struct {
 	From, To, Subject string
 	Body              string // text/plain body, used when AttachPath is empty
 	AttachPath        string
-	AttachName        string // file name shown to the recipient
+	AttachName        string    // file name shown to the recipient
+	attach            io.Reader // optional test hook for streaming/read-error tests
 }
 
 // connectError means the session failed before any message was sent (connect,
@@ -69,6 +70,15 @@ func send(ctx context.Context, s server, m message) error {
 	if err != nil {
 		return fmt.Errorf("invalid recipient address: %w", err)
 	}
+	attach := m.attach
+	if attach == nil && m.AttachPath != "" {
+		file, err := os.Open(m.AttachPath)
+		if err != nil {
+			return fmt.Errorf("open attachment: %w", err)
+		}
+		defer file.Close()
+		attach = file
+	}
 	ctx, cancel := context.WithCancel(ctx) // cancelling the request closes the connection
 	defer cancel()
 	client, conn, err := s.dial(ctx)
@@ -87,8 +97,10 @@ func send(ctx context.Context, s server, m message) error {
 	if err != nil {
 		return fmt.Errorf("data: %w", err)
 	}
-	if err := m.writeTo(body, from, to); err != nil {
-		_ = body.Close() // the write error is the one to report
+	if err := m.writeToReader(body, from, to, attach); err != nil {
+		// Do not call body.Close(): net/smtp writes "\r\n.\r\n" on Close,
+		// which would commit a truncated message. defer client.Close() drops
+		// the connection cleanly.
 		return fmt.Errorf("write message: %w", err)
 	}
 	if err := body.Close(); err != nil {
@@ -129,7 +141,7 @@ func (s server) dial(ctx context.Context) (*smtp.Client, net.Conn, error) {
 		err = client.StartTLS(tlsConfig)
 	}
 	if err == nil && s.User != "" {
-		err = client.Auth(smtp.PlainAuth("", s.User, s.Pass, s.Host))
+		err = client.Auth(smtpAuth(client, s))
 	}
 	if err != nil {
 		_ = client.Close()
@@ -138,17 +150,85 @@ func (s server) dial(ctx context.Context) (*smtp.Client, net.Conn, error) {
 	return client, conn, nil
 }
 
+func smtpAuth(client *smtp.Client, s server) smtp.Auth {
+	if ok, mechs := client.Extension("AUTH"); ok && !hasAuthMech(mechs, "PLAIN") && hasAuthMech(mechs, "LOGIN") {
+		return &loginAuth{user: s.User, pass: s.Pass, host: s.Host}
+	}
+	return smtp.PlainAuth("", s.User, s.Pass, s.Host)
+}
+
+func hasAuthMech(mechs, want string) bool {
+	for _, m := range strings.Fields(mechs) {
+		if strings.EqualFold(m, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLocalhost(name string) bool {
+	return name == "localhost" || name == "127.0.0.1" || name == "::1"
+}
+
+// loginAuth implements SMTP AUTH LOGIN (draft-murchison-sasl-login-00). Like
+// PlainAuth, it refuses to send credentials unencrypted to non-local hosts.
+type loginAuth struct {
+	user, pass, host string
+	step             int
+}
+
+func (a *loginAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if !server.TLS && !isLocalhost(server.Name) {
+		return "", nil, errors.New("unencrypted connection")
+	}
+	if server.Name != a.host {
+		return "", nil, errors.New("wrong host name")
+	}
+	return "LOGIN", nil, nil
+}
+
+func (a *loginAuth) Next(_ []byte, more bool) ([]byte, error) {
+	if !more {
+		return nil, nil
+	}
+	a.step++
+	switch a.step {
+	case 1:
+		return []byte(a.user), nil
+	case 2:
+		return []byte(a.pass), nil
+	default:
+		return nil, errors.New("unexpected server challenge")
+	}
+}
+
 // writeTo writes the message in SMTP DATA form.
 func (m message) writeTo(w io.Writer, from, to *mail.Address) error {
+	return m.writeToReader(w, from, to, m.attach)
+}
+
+func (m message) writeToReader(w io.Writer, from, to *mail.Address, attach io.Reader) error {
 	_, domain, _ := strings.Cut(from.Address, "@")
-	fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: <%s@%s>\r\nMIME-Version: 1.0\r\n",
-		from, to, mime.QEncoding.Encode("utf-8", m.Subject), time.Now().Format(time.RFC1123Z), ids.Must(), domain)
-	if m.AttachPath == "" {
+	if _, err := fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: <%s@%s>\r\nMIME-Version: 1.0\r\n",
+		from, to, mime.QEncoding.Encode("utf-8", m.Subject), time.Now().Format(time.RFC1123Z), ids.Must(), domain); err != nil {
+		return err
+	}
+	if attach == nil && m.AttachPath == "" {
 		_, err := io.WriteString(w, "Content-Type: text/plain; charset=utf-8\r\n\r\n"+m.Body)
 		return err
 	}
+	if attach == nil {
+		file, err := os.Open(m.AttachPath)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		attach = file
+	}
 	parts := multipart.NewWriter(w)
-	fmt.Fprintf(w, "Content-Type: %s\r\n\r\n", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": parts.Boundary()}))
+	if _, err := fmt.Fprintf(w, "Content-Type: %s\r\n\r\n", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": parts.Boundary()})); err != nil {
+		return err
+	}
 	html, err := parts.CreatePart(textproto.MIMEHeader{"Content-Type": {"text/html; charset=utf-8"}})
 	if err != nil {
 		return err
@@ -166,15 +246,10 @@ func (m message) writeTo(w io.Writer, from, to *mail.Address) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.Open(m.AttachPath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
 	// 57 bytes encode to one 76-character base64 line.
 	raw, line := make([]byte, 57), make([]byte, 78)
 	for {
-		n, err := io.ReadFull(file, raw)
+		n, err := io.ReadFull(attach, raw)
 		if n > 0 {
 			encoded := base64.StdEncoding.EncodedLen(n)
 			base64.StdEncoding.Encode(line, raw[:n])

@@ -353,6 +353,171 @@ func TestStreamLifecycleRetriesAACAfterCopyFailure(t *testing.T) {
 	}
 }
 
+func TestWriteConcatFileMultiTrackBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	files := []db.AudioFile{
+		{Index: 1, Duration: db.Ptr(100.0), Metadata: db.FileMetadata{Path: "/audio/01-part'one.mp3"}},
+		{Index: 2, Duration: db.Ptr(150.0), Metadata: db.FileMetadata{Path: "/audio/02-part.mp3"}},
+		{Index: 3, Duration: db.Ptr(120.0), Metadata: db.FileMetadata{Path: "/audio/03-part.mp3"}},
+	}
+	cases := map[string]struct {
+		start     float64
+		wantStart float64
+		wantBody  string
+	}{
+		"from start": {
+			start:     0,
+			wantStart: 0,
+			wantBody:  "file '/audio/01-part'\\''one.mp3'\nduration 100\n\nfile '/audio/02-part.mp3'\nduration 150\n\nfile '/audio/03-part.mp3'\nduration 120",
+		},
+		"exact track 2 boundary": {
+			start:     100,
+			wantStart: 100,
+			wantBody:  "file '/audio/02-part.mp3'\nduration 150\n\nfile '/audio/03-part.mp3'\nduration 120",
+		},
+		"inside track 3": {
+			start:     270,
+			wantStart: 250,
+			wantBody:  "file '/audio/03-part.mp3'\nduration 120",
+		},
+		"past end keeps last track": {
+			start:     500,
+			wantStart: 250,
+			wantBody:  "file '/audio/03-part.mp3'\nduration 120",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			out := filepath.Join(dir, "files.txt")
+			gotStart, err := writeConcatFile(files, out, tc.start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotStart != tc.wantStart {
+				t.Errorf("trackStartTime = %v, want %v", gotStart, tc.wantStart)
+			}
+			raw, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(raw) != tc.wantBody {
+				t.Errorf("files.txt =\n%s\nwant:\n%s", raw, tc.wantBody)
+			}
+		})
+	}
+}
+
+func TestMultiFileHLSTranscodeSeekAndResume(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	mediaDir := t.TempDir()
+	trackPaths := []string{
+		filepath.Join(mediaDir, "track1.mp3"),
+		filepath.Join(mediaDir, "track2.mp3"),
+		filepath.Join(mediaDir, "track3.mp3"),
+	}
+	for _, p := range trackPaths {
+		if err := os.WriteFile(p, []byte("mp3"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var book db.Book
+	if err := e.d.Get(ctx, &book, `SELECT * FROM books WHERE id = ?`, sagaBook); err != nil {
+		t.Fatal(err)
+	}
+	book.AudioFiles.V = []db.AudioFile{
+		{Index: 1, Ino: "1", Duration: db.Ptr(100.0), Metadata: db.FileMetadata{Path: trackPaths[0], Ext: ".mp3", Filename: "track1.mp3"}},
+		{Index: 2, Ino: "2", Duration: db.Ptr(150.0), Metadata: db.FileMetadata{Path: trackPaths[1], Ext: ".mp3", Filename: "track2.mp3"}},
+		{Index: 3, Ino: "3", Duration: db.Ptr(120.0), Metadata: db.FileMetadata{Path: trackPaths[2], Ext: ".mp3", Filename: "track3.mp3"}},
+	}
+	book.Duration = db.Ptr(370.0)
+	if err := e.d.Update(ctx, "books", &book, "audioFiles", "duration"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.Exec(ctx, `UPDATE mediaProgresses SET currentTime = 300, duration = 370 WHERE userId = ? AND mediaItemId = ?`, listenerID, sagaBook); err != nil {
+		t.Fatal(err)
+	}
+
+	captureDir := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "ffmpeg")
+	script := "#!/bin/sh\n" +
+		"run=$(($(ls '" + captureDir + "'/done-* 2>/dev/null | wc -l) + 1))\n" +
+		"printf '%s\\n' \"$@\" > '" + captureDir + "/args-'\"$run\"\n" +
+		"prev=\nfor arg in \"$@\"; do\n" +
+		"  if [ \"$prev\" = -i ]; then cp \"$arg\" '" + captureDir + "/concat-'\"$run\"; fi\n" +
+		"  prev=$arg\ndone\n" +
+		": > '" + captureDir + "/done-'\"$run\"\n" +
+		"exec sleep 30\n"
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FFMPEG_PATH", bin)
+
+	id, _ := lifecycleStart(t, e)
+	waitForFile(t, filepath.Join(captureDir, "done-1"))
+
+	// Initial resume at 300s seeks back 30s -> 270s (20s into track 3, which starts at 250s).
+	wantConcat := "file '" + trackPaths[2] + "'\nduration 120"
+	rawConcat, err := os.ReadFile(filepath.Join(captureDir, "concat-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawConcat) != wantConcat {
+		t.Fatalf("initial files.txt =\n%s\nwant:\n%s", rawConcat, wantConcat)
+	}
+	rawArgs, err := os.ReadFile(filepath.Join(captureDir, "args-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args1 := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	assertArgsContainPair(t, args1, "-seek_timestamp", "1")
+	assertArgsContainPair(t, args1, "-ss", "20.0s")
+	assertArgsContainPair(t, args1, "-start_number", "45")
+
+	// Seeking backward to segment 20 (at = 120s, t.startTime = 90s, seek = 60s) rewrites files.txt from track 1.
+	e.expect(t, 404, "", "GET", "/hls/"+id+"/output-20.ts", "")
+	waitIdle(t, e.streamOf(id), 10)
+	waitForFile(t, filepath.Join(captureDir, "done-2"))
+	rawConcat2, err := os.ReadFile(filepath.Join(captureDir, "concat-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantConcat2 := "file '" + trackPaths[0] + "'\nduration 100\n\nfile '" + trackPaths[1] + "'\nduration 150\n\nfile '" + trackPaths[2] + "'\nduration 120"
+	if string(rawConcat2) != wantConcat2 {
+		t.Fatalf("reset files.txt =\n%s\nwant:\n%s", rawConcat2, wantConcat2)
+	}
+	rawArgs2, err := os.ReadFile(filepath.Join(captureDir, "args-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args2 := strings.Split(strings.TrimSpace(string(rawArgs2)), "\n")
+	assertArgsContainPair(t, args2, "-seek_timestamp", "1")
+	assertArgsContainPair(t, args2, "-ss", "60.0s")
+	assertArgsContainPair(t, args2, "-start_number", "10")
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+}
+
+func assertArgsContainPair(t *testing.T, args []string, flag, val string) {
+	t.Helper()
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag && args[i+1] == val {
+			return
+		}
+	}
+	t.Fatalf("ffmpeg args %v missing %s %s", args, flag, val)
+}
+
 // Failure may detach the stream before the play HTTP response arrives. Observe
 // the event and capability URL rather than requiring an internal stream pointer.
 func lifecycleStart(t *testing.T, e *env) (string, string) {

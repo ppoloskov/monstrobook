@@ -11,15 +11,19 @@ import (
 )
 
 // fakeSMTP is a minimal SMTP server on a local listener. It accepts any number
-// of sessions, records each delivered message and can require AUTH PLAIN.
+// of sessions, records each delivered message and can require AUTH PLAIN/LOGIN.
 type fakeSMTP struct {
-	listener net.Listener
-	user     string // when set, AUTH PLAIN with user/pass is required
-	pass     string
-	rejectTo bool // answer RCPT TO with 550
+	listener  net.Listener
+	user      string // when set, AUTH with user/pass is required
+	pass      string
+	authMechs string // advertised AUTH mechanisms when user != ""; defaults to "PLAIN"
+	rejectTo  bool   // answer RCPT TO with 550
 
-	mu       sync.Mutex
-	messages []delivered
+	mu          sync.Mutex
+	messages    []delivered
+	authUsed    string
+	dataStarted int
+	dataAborted int
 }
 
 type delivered struct{ From, To, Data string }
@@ -55,6 +59,18 @@ func (f *fakeSMTP) received() []delivered {
 	return append([]delivered(nil), f.messages...)
 }
 
+func (f *fakeSMTP) lastAuth() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.authUsed
+}
+
+func (f *fakeSMTP) dataStats() (started, aborted int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dataStarted, f.dataAborted
+}
+
 func (f *fakeSMTP) serve(conn net.Conn) {
 	defer conn.Close()
 	reply := func(format string, args ...any) { _, _ = fmt.Fprintf(conn, format+"\r\n", args...) }
@@ -70,14 +86,42 @@ func (f *fakeSMTP) serve(conn net.Conn) {
 		switch {
 		case strings.HasPrefix(command, "EHLO"):
 			if f.user != "" {
+				mechs := f.authMechs
+				if mechs == "" {
+					mechs = "PLAIN"
+				}
 				reply("250-localhost")
-				reply("250 AUTH PLAIN")
+				reply("250 AUTH " + mechs)
 			} else {
 				reply("250 localhost")
 			}
 		case strings.HasPrefix(command, "AUTH PLAIN "):
+			f.mu.Lock()
+			f.authUsed = "PLAIN"
+			f.mu.Unlock()
 			raw, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(command, "AUTH PLAIN "))
 			if string(raw) == "\x00"+f.user+"\x00"+f.pass {
+				reply("235 ok")
+			} else {
+				reply("535 bad credentials")
+			}
+		case command == "AUTH LOGIN":
+			f.mu.Lock()
+			f.authUsed = "LOGIN"
+			f.mu.Unlock()
+			reply("334 " + base64.StdEncoding.EncodeToString([]byte("Username:")))
+			uLine, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			uRaw, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(uLine))
+			reply("334 " + base64.StdEncoding.EncodeToString([]byte("Password:")))
+			pLine, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			pRaw, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(pLine))
+			if string(uRaw) == f.user && string(pRaw) == f.pass {
 				reply("235 ok")
 			} else {
 				reply("535 bad credentials")
@@ -93,11 +137,17 @@ func (f *fakeSMTP) serve(conn net.Conn) {
 			current.To = strings.Trim(strings.TrimPrefix(command, "RCPT TO:"), "<>")
 			reply("250 ok")
 		case command == "DATA":
+			f.mu.Lock()
+			f.dataStarted++
+			f.mu.Unlock()
 			reply("354 go ahead")
 			var data strings.Builder
 			for {
 				part, err := reader.ReadString('\n')
 				if err != nil {
+					f.mu.Lock()
+					f.dataAborted++
+					f.mu.Unlock()
 					return
 				}
 				if part == ".\r\n" {

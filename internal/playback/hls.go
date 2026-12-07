@@ -37,6 +37,7 @@ type stream struct {
 	userID       string
 	libraryItem  item.Expanded
 	episode      *item.EpisodeExpanded
+	files        []db.AudioFile
 	duration     float64
 	aacEncodable bool
 
@@ -104,16 +105,10 @@ func (h *Handler) startStream(sessionID, userID string, libraryItem item.Expande
 			_ = os.RemoveAll(root) // best-effort cleanup after setup failure
 		}
 	}()
-	var list strings.Builder
 	for _, file := range files {
-		path := file.Metadata.Path
-		if path == "" {
+		if file.Metadata.Path == "" {
 			return nil, errors.New("audio track path is empty")
 		}
-		list.WriteString("file '" + strings.ReplaceAll(path, "'", "'\\''") + "'\n")
-	}
-	if err := os.WriteFile(filepath.Join(root, "files.txt"), []byte(list.String()), 0600); err != nil {
-		return nil, fmt.Errorf("write FFmpeg concat file: %w", err)
 	}
 	codec := transcodeAudioCodec(files)
 	resetDelay := 500 * time.Millisecond
@@ -122,14 +117,56 @@ func (h *Handler) startStream(sessionID, userID string, libraryItem item.Expande
 		ext := strings.ToLower(strings.TrimPrefix(files[0].Metadata.Ext, "."))
 		encodable = ext == "mp4" || ext == "m4a" || ext == "m4b"
 	}
-	t := &stream{root: root, audioCodec: codec, handler: h, userID: userID, libraryItem: libraryItem, episode: episode,
+	t := &stream{root: root, files: slices.Clone(files), audioCodec: codec, handler: h, userID: userID, libraryItem: libraryItem, episode: episode,
 		duration: duration, resetDelay: resetDelay, startTime: start,
 		aacEncodable: encodable, segmentStart: segmentOf(start), segments: map[int]struct{}{}}
+	if _, err := writeConcatFile(t.files, filepath.Join(root, "files.txt"), math.Max(start-30, 0)); err != nil {
+		return nil, err
+	}
 	if err := t.writePlaylist(duration); err != nil {
 		return nil, err
 	}
 	ready = true
 	return t, nil
+}
+
+// writeConcatFile writes the FFmpeg concat demuxer file starting at the track
+// containing startTime (or the last track when startTime is at or past the end)
+// and returns that first included track's cumulative start time (ffmpegHelpers.js:17-48).
+func writeConcatFile(files []db.AudioFile, outputPath string, startTime float64) (float64, error) {
+	if len(files) == 0 {
+		return 0, nil
+	}
+	startIdx := len(files) - 1
+	var trackStartTime float64
+	var cumulative float64
+	for i, file := range files {
+		dur := db.Val(file.Duration)
+		if startTime <= 0 || cumulative+dur > startTime || i == len(files)-1 {
+			startIdx = i
+			trackStartTime = cumulative
+			break
+		}
+		cumulative += dur
+	}
+
+	var list strings.Builder
+	for i, file := range files[startIdx:] {
+		path := file.Metadata.Path
+		if path == "" {
+			return 0, errors.New("audio track path is empty")
+		}
+		if i > 0 {
+			list.WriteString("\n\n")
+		}
+		escaped := strings.ReplaceAll(filepath.ToSlash(path), "'", "'\\''")
+		dur := db.Val(file.Duration)
+		fmt.Fprintf(&list, "file '%s'\nduration %s", escaped, strconv.FormatFloat(dur, 'f', -1, 64))
+	}
+	if err := os.WriteFile(outputPath, []byte(list.String()), 0600); err != nil {
+		return 0, fmt.Errorf("write FFmpeg concat file: %w", err)
+	}
+	return trackStartTime, nil
 }
 
 // segmentOf is the segment ffmpeg starts at for a seek to position (30 seconds early).
@@ -182,21 +219,33 @@ func (t *stream) startLocked() {
 	if t.closed {
 		return
 	}
-	var args []string
-	if seek := math.Max(t.startTime-30, 0); seek > 0 {
-		args = append(args, "-ss", strconv.FormatFloat(math.Round(seek*10)/10, 'f', 1, 64)+"s")
+	seek := math.Max(t.startTime-30, 0)
+	trackStartTime, err := writeConcatFile(t.files, filepath.Join(t.root, "files.txt"), seek)
+	if err != nil {
+		slog.Error("write FFmpeg concat file", "dir", t.root, "error", err)
+		go t.fail()
+		return
 	}
-	args = append(args, "-y", "-f", "concat", "-safe", "0", "-i", filepath.Join(t.root, "files.txt"), "-map", "0:a", "-c:a", t.audioCodec,
-		"-f", "hls", "-copyts", "-avoid_negative_ts", "make_non_negative", "-max_delay", "5000000", "-max_muxing_queue_size", "2048",
-		"-hls_time", strconv.Itoa(segmentSeconds), "-hls_segment_type", "mpegts", "-start_number", strconv.Itoa(t.segmentStart),
-		"-hls_playlist_type", "vod", "-hls_list_size", "0", "-hls_allow_cache", "0",
-		"-hls_segment_filename", filepath.Join(t.root, "output-%d.ts"), filepath.Join(t.root, "final-output.m3u8"))
+	args := t.ffmpegArgs(seek, trackStartTime)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	runReset := t.resetting
 	t.cancel, t.done, t.complete = cancel, done, false
 	t.runReset = runReset
 	go t.supervise(ctx, cancel, done, args)
+}
+
+func (t *stream) ffmpegArgs(seek, trackStartTime float64) []string {
+	var args []string
+	if seek > 0 {
+		shifted := math.Max(seek-trackStartTime, 0)
+		args = append(args, "-seek_timestamp", "1", "-ss", strconv.FormatFloat(math.Round(shifted*10)/10, 'f', 1, 64)+"s")
+	}
+	return append(args, "-y", "-f", "concat", "-safe", "0", "-i", filepath.Join(t.root, "files.txt"), "-map", "0:a", "-c:a", t.audioCodec,
+		"-f", "hls", "-copyts", "-avoid_negative_ts", "make_non_negative", "-max_delay", "5000000", "-max_muxing_queue_size", "2048",
+		"-hls_time", strconv.Itoa(segmentSeconds), "-hls_segment_type", "mpegts", "-start_number", strconv.Itoa(t.segmentStart),
+		"-hls_playlist_type", "vod", "-hls_list_size", "0", "-hls_allow_cache", "0",
+		"-hls_segment_filename", filepath.Join(t.root, "output-%d.ts"), filepath.Join(t.root, "final-output.m3u8"))
 }
 
 func (t *stream) supervise(ctx context.Context, cancel context.CancelFunc, done chan struct{}, args []string) {
