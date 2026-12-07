@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/url"
 	"path"
@@ -48,7 +49,8 @@ func (g google) searchBooks(ctx context.Context, q BookQuery) ([]BookResult, err
 		Items []googleVolume `json:"items"`
 	}](ctx, g.getter, queryURL(g.base, "q", query))
 	if err != nil {
-		return nil, nil // a failing provider is an empty answer
+		slog.Warn("google: book search failed", "error", err)
+		return nil, err
 	}
 	var out []BookResult
 	for _, item := range resp.Items {
@@ -121,16 +123,22 @@ func (o openLibrary) searchBooks(ctx context.Context, q BookQuery) ([]BookResult
 	base := strings.TrimRight(o.base, "/")
 	resp, err := fetchJSON[struct {
 		Docs []openLibraryDoc `json:"docs"`
-	}](ctx, o.getter, queryURL(base+"/search.json", "title", q.Title, "author", q.Author))
+	}](ctx, o.getter, queryURL(base+"/search.json", "title", q.Title))
 	if err != nil {
-		return nil, nil // a failing provider is an empty answer
+		slog.Warn("openlibrary: book search failed", "error", err)
+		return nil, err
 	}
-	var out []BookResult
+	var docs []openLibraryDoc
 	for _, doc := range resp.Docs {
-		if doc.Key == "" {
-			continue
+		if doc.Key != "" {
+			docs = append(docs, doc)
 		}
-		work, _ := fetchJSON[openLibraryWork](ctx, o.getter, base+"/"+strings.TrimPrefix(doc.Key, "/")+".json") // a work without details still lists
+	}
+	out := mapBounded(ctx, detailFetchConcurrency, docs, func(ctx context.Context, doc openLibraryDoc) BookResult {
+		work, err := fetchJSON[openLibraryWork](ctx, o.getter, base+"/"+strings.TrimPrefix(doc.Key, "/")+".json") // a work without details still lists
+		if err != nil {
+			slog.Warn("openlibrary: work lookup failed", "key", doc.Key, "error", err)
+		}
 		book := BookResult{
 			ID: jsonString(path.Base(doc.Key)), Key: doc.Key, Edition: doc.CoverEdition,
 			FirstPublishDate: string(work.FirstPublishDate), Title: doc.Title, Author: strings.Join(doc.AuthorNames, ", "),
@@ -149,7 +157,10 @@ func (o openLibrary) searchBooks(ctx context.Context, q BookQuery) ([]BookResult
 				book.PublishedYear = year
 			}
 		}
-		out = append(out, book)
+		return book
+	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return out, nil
 }
@@ -200,20 +211,47 @@ func (f fantLab) searchBooks(ctx context.Context, q BookQuery) ([]BookResult, er
 		WorkTypeID looseText       `json:"work_type_id"`
 	}](ctx, f.getter, queryURL(f.base+"/search-works", "q", search, "page", "1", "onlymatches", "1"))
 	if err != nil {
-		return nil, nil // a failing provider is an empty answer
+		slog.Warn("fantlab: book search failed", "error", err)
+		return nil, err
 	}
-	var out []BookResult
+	var workIDs []string
 	for _, match := range matches {
 		workType, _ := strconv.Atoi(string(match.WorkTypeID)) // not a number: not skipped
 		id := rawText(match.WorkID)
-		if id == "" || slices.Contains(fantLabSkippedTypes, workType) {
-			continue
+		if id != "" && !slices.Contains(fantLabSkippedTypes, workType) {
+			workIDs = append(workIDs, id)
 		}
+	}
+	type fetchedWork struct {
+		book BookResult
+		ok   bool
+		err  error
+	}
+	fetched := mapBounded(ctx, detailFetchConcurrency, workIDs, func(ctx context.Context, id string) fetchedWork {
 		work, err := fetchJSON[fantLabWork](ctx, f.getter, f.base+"/work/"+url.PathEscape(id)+"/extended")
-		if err != nil || (len(work.WorkID) == 0 && work.Name == "") {
-			continue
+		if err != nil {
+			slog.Warn("fantlab: work lookup failed", "workId", id, "error", err)
+			return fetchedWork{err: err}
 		}
-		out = append(out, f.book(ctx, work))
+		if len(work.WorkID) == 0 && work.Name == "" {
+			return fetchedWork{}
+		}
+		return fetchedWork{book: f.book(ctx, work), ok: true}
+	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var out []BookResult
+	var firstErr error
+	for _, item := range fetched {
+		if item.ok {
+			out = append(out, item.book)
+		} else if firstErr == nil && item.err != nil && !isNotFoundError(item.err) {
+			firstErr = item.err
+		}
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }
@@ -253,9 +291,12 @@ func (f fantLab) book(ctx context.Context, work fantLabWork) BookResult {
 		last := block.List[len(block.List)-1]
 		book.ISBN = string(last.ISBN)
 		if id := rawText(last.EditionID); id != "" {
-			if ed, err := fetchJSON[struct {
+			ed, err := fetchJSON[struct {
 				Image string `json:"image"`
-			}](ctx, f.getter, f.base+"/edition/"+url.PathEscape(id)); err == nil && ed.Image != "" {
+			}](ctx, f.getter, f.base+"/edition/"+url.PathEscape(id))
+			if err != nil {
+				slog.Warn("fantlab: edition lookup failed", "editionId", id, "error", err)
+			} else if ed.Image != "" {
 				book.Cover = "https://fantlab.ru" + ed.Image
 			}
 		}
@@ -281,7 +322,8 @@ func (a audiobookCovers) searchBooks(ctx context.Context, q BookQuery) ([]BookRe
 		} `json:"versions"`
 	}](ctx, a.getter, queryURL(a.base, "q", q.Title))
 	if err != nil {
-		return nil, nil // a failing provider is an empty answer
+		slog.Warn("audiobookcovers: cover search failed", "error", err)
+		return nil, err
 	}
 	var out []BookResult
 	for _, item := range items {

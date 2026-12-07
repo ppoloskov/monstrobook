@@ -9,14 +9,31 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	requestTimeout   = 10 * time.Second
-	maxResponseBytes = 8 << 20
+	requestTimeout         = 10 * time.Second
+	maxResponseBytes       = 8 << 20
+	detailFetchConcurrency = 5
 )
+
+type httpStatusError struct {
+	StatusCode int
+	RetryAfter string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("provider returned HTTP %d", e.StatusCode)
+}
+
+func isNotFoundError(err error) bool {
+	var statusErr *httpStatusError
+	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound
+}
 
 // getter fetches JSON from a provider with one client.
 type getter struct{ client *http.Client }
@@ -40,7 +57,10 @@ func (g getter) body(ctx context.Context, endpoint string, header http.Header) (
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, fmt.Errorf("provider returned HTTP %d", response.StatusCode)
+		return nil, &httpStatusError{
+			StatusCode: response.StatusCode,
+			RetryAfter: response.Header.Get("Retry-After"),
+		}
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil {
@@ -152,4 +172,65 @@ func appendUnique(dst []string, val string) []string {
 		return append(dst, val)
 	}
 	return dst
+}
+
+// mapBounded runs fn on each item using at most limit concurrent goroutines,
+// preserving order. Remaining items are skipped once ctx is cancelled.
+func mapBounded[T, R any](ctx context.Context, limit int, items []T, fn func(context.Context, T) R) []R {
+	if len(items) == 0 {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 1
+	}
+	results := make([]R, len(items))
+	sem := make(chan struct{}, limit)
+	var wg sync.WaitGroup
+	for i, item := range items {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return results
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			results[i] = fn(ctx, item)
+		})
+	}
+	wg.Wait()
+	return results
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func parseRetryAfter(header string, fallback, max time.Duration) time.Duration {
+	secs, err := strconv.Atoi(strings.TrimSpace(header))
+	if err != nil || secs <= 0 {
+		return fallback
+	}
+	d := time.Duration(secs) * time.Second
+	if max > 0 && d > max {
+		return max
+	}
+	return d
 }

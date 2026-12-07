@@ -30,29 +30,31 @@ func jsonError(w http.ResponseWriter, r *http.Request, status int, message strin
 	return httpx.JSONStatus(w, r, status, errorBody{Error: message})
 }
 
-// searchBooksRoute is GET /api/search/books: one provider, no retries. A
-// failing provider answers an empty list.
+// searchBooksRoute is GET /api/search/books: searches one provider with fuzzy
+// retries, Open Library distance filtering, and Audible duration sorting when
+// a book item id is provided. A failing provider answers an empty list.
 func (h *Handler) searchBooksRoute(w http.ResponseWriter, r *http.Request) error {
 	query := r.URL.Query()
 	// The match modal names the item it matches; an unknown item is a 404
 	// before any provider is asked.
+	var bookDuration float64
 	if id := query.Get("id"); id != "" {
-		var found int
-		if err := h.d.Get(r.Context(), &found, `SELECT COUNT(*) FROM libraryItems WHERE id = ?`, id); err != nil {
-			return httpx.Internal("", fmt.Errorf("find library item: %w", err))
-		}
-		if found == 0 {
+		var duration sql.NullFloat64
+		err := h.d.Get(r.Context(), &duration, `SELECT b.duration FROM libraryItems li LEFT JOIN books b ON b.id = li.mediaId AND li.mediaType = 'book' WHERE li.id = ?`, id)
+		if errors.Is(err, sql.ErrNoRows) {
 			return jsonError(w, r, http.StatusNotFound, fmt.Sprintf("library item %q not found", id))
 		}
+		if err != nil {
+			return httpx.Internal("", fmt.Errorf("find library item: %w", err))
+		}
+		bookDuration = duration.Float64
 	}
 	q := BookQuery{
 		Provider: cmp.Or(query.Get("provider"), "google"), Title: query.Get("title"), Author: query.Get("author"),
 		ISBN: query.Get("isbn"), ASIN: query.Get("asin"), Region: query.Get("region"),
+		Duration: bookDuration, MaxFuzzy: 5,
 	}
-	results, err := h.searchBookOnce(r.Context(), q)
-	if err != nil {
-		slog.Warn("metadata: custom provider search failed", "provider", q.Provider, "error", err)
-	}
+	results := h.SearchBooks(r.Context(), q)
 	if results == nil {
 		results = []BookResult{}
 	}
@@ -114,6 +116,7 @@ func (h *Handler) searchPodcastsRoute(w http.ResponseWriter, r *http.Request) er
 	}
 	results, err := h.svc.itunes.searchPodcasts(r.Context(), term, country)
 	if err != nil {
+		slog.Warn("itunes: podcast search failed", "error", err)
 		results = []PodcastResult{} // a failing provider is an empty answer
 	}
 	return httpx.JSON(w, r, results)

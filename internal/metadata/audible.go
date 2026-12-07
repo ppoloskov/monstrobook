@@ -6,12 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 
 	"monstrobook/internal/text"
+)
+
+const (
+	audnexusMinInterval   = 150 * time.Millisecond
+	audnexusDefaultRetry  = 5 * time.Second
+	audnexusMaxRetryAfter = 30 * time.Second
 )
 
 // audible searches the Audible catalog and reads each hit from Audnexus.
@@ -36,51 +45,124 @@ func (a audible) searchBooks(ctx context.Context, q BookQuery) ([]BookResult, er
 	if !known {
 		region = ""
 	}
-	var asins []string
-	if asin := firstASIN(q.ASIN, q.Title); asin != "" {
-		asins = []string{asin}
-	} else {
-		catalog := a.catalog
-		if known && strings.Contains(catalog, "api.audible.com") {
-			catalog = strings.Replace(catalog, "api.audible.com", "api.audible"+domain, 1)
+	asin := strings.ToUpper(q.ASIN)
+	var firstErr error
+	if validASIN(asin) {
+		book, ok, err := a.audnexus.book(ctx, asin, region)
+		if ok {
+			return []BookResult{book.result()}, nil
 		}
-		resp, err := fetchJSON[struct {
-			Products []struct {
-				ASIN string `json:"asin"`
-			} `json:"products"`
-		}](ctx, a.getter, queryURL(catalog, "num_results", "10", "products_sort_by", "Relevance", "title", q.Title, "author", q.Author))
-		if err != nil {
-			return nil, nil // a failing provider is an empty answer
-		}
-		for _, product := range resp.Products {
-			if asin := strings.ToUpper(product.ASIN); validASIN(asin) {
-				asins = append(asins, asin)
-			}
+		if err != nil && !isNotFoundError(err) {
+			firstErr = err
 		}
 	}
-	var out []BookResult
-	for _, asin := range asins {
-		if book, ok := a.audnexus.book(ctx, asin, region); ok {
-			out = append(out, book.result())
+	if titleASIN := strings.ToUpper(q.Title); validASIN(titleASIN) && titleASIN != asin {
+		book, ok, err := a.audnexus.book(ctx, titleASIN, region)
+		if ok {
+			return []BookResult{book.result()}, nil
 		}
+		if firstErr == nil && err != nil && !isNotFoundError(err) {
+			firstErr = err
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	catalog := a.catalog
+	if known && strings.Contains(catalog, "api.audible.com") {
+		catalog = strings.Replace(catalog, "api.audible.com", "api.audible"+domain, 1)
+	}
+	resp, err := fetchJSON[struct {
+		Products []struct {
+			ASIN string `json:"asin"`
+		} `json:"products"`
+	}](ctx, a.getter, queryURL(catalog, "num_results", "10", "products_sort_by", "Relevance", "title", q.Title, "author", q.Author))
+	if err != nil {
+		slog.Warn("audible: catalog search failed", "provider", q.Provider, "error", err)
+		return nil, err
+	}
+	var asins []string
+	for _, product := range resp.Products {
+		if pASIN := strings.ToUpper(product.ASIN); validASIN(pASIN) {
+			asins = append(asins, pASIN)
+		}
+	}
+
+	type fetchedBook struct {
+		book BookResult
+		ok   bool
+		err  error
+	}
+	fetched := mapBounded(ctx, detailFetchConcurrency, asins, func(ctx context.Context, pASIN string) fetchedBook {
+		book, ok, err := a.audnexus.book(ctx, pASIN, region)
+		if !ok {
+			return fetchedBook{err: err}
+		}
+		return fetchedBook{book: book.result(), ok: true}
+	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var out []BookResult
+	for _, item := range fetched {
+		if item.ok {
+			out = append(out, item.book)
+		} else if firstErr == nil && item.err != nil && !isNotFoundError(item.err) {
+			firstErr = item.err
+		}
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }
 
-// firstASIN is the first candidate that is an ASIN, upper-cased.
-func firstASIN(candidates ...string) string {
-	for _, candidate := range candidates {
-		if candidate = strings.ToUpper(candidate); validASIN(candidate) {
-			return candidate
-		}
+// rateLimiter spaces Audnexus requests by at least minInterval. A nil limiter
+// or non-positive interval imposes no delay.
+type rateLimiter struct {
+	mu          sync.Mutex
+	minInterval time.Duration
+	next        time.Time
+}
+
+func (l *rateLimiter) setInterval(d time.Duration) {
+	if l == nil {
+		return
 	}
-	return ""
+	l.mu.Lock()
+	l.minInterval = d
+	l.next = time.Time{}
+	l.mu.Unlock()
+}
+
+func (l *rateLimiter) wait(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	interval := l.minInterval
+	if interval <= 0 {
+		l.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	target := l.next
+	if now.After(target) {
+		target = now
+	}
+	l.next = target.Add(interval)
+	wait := target.Sub(now)
+	l.mu.Unlock()
+	return sleepContext(ctx, wait)
 }
 
 // audnexus reads books, authors and chapters from the Audnexus API.
 type audnexus struct {
 	getter
-	base string
+	base         string
+	limiter      *rateLimiter
+	defaultRetry time.Duration // 0 defaults to audnexusDefaultRetry
 }
 
 var (
@@ -161,16 +243,49 @@ func (a audnexus) endpoint(parts ...string) string {
 	return out
 }
 
+func fetchAudnexus[T any](ctx context.Context, a audnexus, endpoint string) (T, error) {
+	var zero T
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := a.limiter.wait(ctx); err != nil {
+			return zero, err
+		}
+		res, err := fetchJSON[T](ctx, a.getter, endpoint)
+		if err == nil {
+			return res, nil
+		}
+		var statusErr *httpStatusError
+		if attempt == 0 && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusTooManyRequests {
+			fallback := a.defaultRetry
+			if fallback <= 0 {
+				fallback = audnexusDefaultRetry
+			}
+			delay := parseRetryAfter(statusErr.RetryAfter, fallback, audnexusMaxRetryAfter)
+			slog.Warn("audnexus: rate limit exceeded, retrying", "retryAfter", delay, "url", endpoint)
+			if sleepErr := sleepContext(ctx, delay); sleepErr != nil {
+				return zero, sleepErr
+			}
+			continue
+		}
+		return zero, err
+	}
+	return zero, errors.New("audnexus: retry exhausted")
+}
+
 // book fetches one book; ok is false when Audnexus does not know the ASIN.
-func (a audnexus) book(ctx context.Context, asin, region string) (audnexusBook, bool) {
-	book, err := fetchJSON[audnexusBook](ctx, a.getter, queryURL(a.endpoint("books", asin), "region", region))
-	return book, err == nil && book.ASIN != ""
+func (a audnexus) book(ctx context.Context, asin, region string) (audnexusBook, bool, error) {
+	book, err := fetchAudnexus[audnexusBook](ctx, a, queryURL(a.endpoint("books", asin), "region", region))
+	if err != nil {
+		slog.Warn("audnexus: book request failed", "asin", asin, "region", region, "error", err)
+		return audnexusBook{}, false, err
+	}
+	return book, book.ASIN != "", nil
 }
 
 // chapters is the chapters document of a book, as Audnexus sends it.
 func (a audnexus) chapters(ctx context.Context, asin, region string) (json.RawMessage, error) {
-	chapters, err := fetchJSON[json.RawMessage](ctx, a.getter, queryURL(a.endpoint("books", asin, "chapters"), "region", region))
+	chapters, err := fetchAudnexus[json.RawMessage](ctx, a, queryURL(a.endpoint("books", asin, "chapters"), "region", region))
 	if err != nil {
+		slog.Warn("audnexus: chapters request failed", "asin", asin, "region", region, "error", err)
 		return nil, err
 	}
 	if len(chapters) == 0 || string(chapters) == "null" {
@@ -187,7 +302,7 @@ func (a audnexus) authorByASIN(ctx context.Context, asin, region string) *Author
 		slog.Warn("audnexus: invalid ASIN", "asin", asin)
 		return nil
 	}
-	author, err := fetchJSON[AuthorResult](ctx, a.getter, queryURL(a.endpoint("authors", asin), "region", region))
+	author, err := fetchAudnexus[AuthorResult](ctx, a, queryURL(a.endpoint("authors", asin), "region", region))
 	if err != nil {
 		slog.Warn("audnexus: author request failed", "asin", asin, "error", err)
 		return nil
@@ -197,7 +312,7 @@ func (a audnexus) authorByASIN(ctx context.Context, asin, region string) *Author
 
 // authorCandidates searches authors by name.
 func (a audnexus) authorCandidates(ctx context.Context, name, region string) ([]AuthorResult, error) {
-	candidates, err := fetchJSON[[]AuthorResult](ctx, a.getter, queryURL(a.endpoint("authors"), "name", name, "region", region))
+	candidates, err := fetchAudnexus[[]AuthorResult](ctx, a, queryURL(a.endpoint("authors"), "name", name, "region", region))
 	if err != nil {
 		return nil, fmt.Errorf("author search %q: %w", name, err)
 	}

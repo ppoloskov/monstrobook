@@ -54,7 +54,7 @@ func (h *Handler) fuzzySearch(ctx context.Context, q BookQuery) []BookResult {
 	title, author := truncateRunes(q.Title, maxSearchTermRunes), truncateRunes(q.Author, maxSearchTermRunes)
 	try := func(title, author string) []BookResult {
 		attempt := q
-		attempt.Title, attempt.Author, attempt.Region = title, author, ""
+		attempt.Title, attempt.Author = title, author
 		return h.runSearch(ctx, attempt)
 	}
 	books := try(title, author)
@@ -83,10 +83,14 @@ func (h *Handler) fuzzySearch(ctx context.Context, q BookQuery) []BookResult {
 }
 
 // runSearch is one provider search; Open Library results are also filtered by
-// their distance to the query and ordered by it.
+// their distance to the query and ordered by it. Errors are treated as empty
+// results (built-in providers already log failures).
 func (h *Handler) runSearch(ctx context.Context, q BookQuery) []BookResult {
 	slog.Debug("metadata: book search", "title", q.Title, "author", q.Author, "provider", q.Provider)
-	books, _ := h.searchBookOnce(ctx, q) // built-ins answer failure as no results
+	books, err := h.searchBookOnce(ctx, q)
+	if err != nil {
+		return nil
+	}
 	if q.Provider == "openlibrary" {
 		books = filterByDistance(books, q.Title, q.Author)
 	}
@@ -133,6 +137,7 @@ func (h *Handler) authorCandidates(ctx context.Context, cleanAuthor string, titl
 func (h *Handler) validateAuthor(ctx context.Context, name string) string {
 	known, err := h.svc.audnexus.authorCandidates(ctx, name, "")
 	if err != nil {
+		slog.Warn("audnexus: author validation failed", "author", name, "error", err)
 		return ""
 	}
 	for i, author := range known {

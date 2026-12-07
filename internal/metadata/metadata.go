@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"monstrobook/internal/auth"
 	"monstrobook/internal/db"
@@ -36,9 +37,7 @@ func DefaultEndpoints() Endpoints {
 	}
 }
 
-// bookSearcher is a provider that finds books. A provider that fails answers
-// with no results rather than an error: one broken service must not break a
-// search across several.
+// bookSearcher is a provider that finds books.
 type bookSearcher interface {
 	searchBooks(ctx context.Context, q BookQuery) ([]BookResult, error)
 }
@@ -55,12 +54,16 @@ type services struct {
 }
 
 func newServices(get getter, e Endpoints) services {
-	nexus := audnexus{get, e.Audnexus}
+	nexus := audnexus{getter: get, base: e.Audnexus, limiter: &rateLimiter{}}
 	return services{
 		google: google{get, e.Google}, itunes: itunes{get, e.ITunes}, openLibrary: openLibrary{get, e.OpenLibrary},
 		fantLab: fantLab{get, strings.TrimRight(e.FantLab, "/")}, audiobookCovers: audiobookCovers{get, e.AudiobookCovers},
 		audible: audible{get, e.Audible, nexus}, audnexus: nexus,
 	}
+}
+
+func (s *services) setAudnexusInterval(d time.Duration) {
+	s.audnexus.limiter.setInterval(d)
 }
 
 // bookProvider is the built-in provider named by value. Any unknown name is
@@ -93,10 +96,12 @@ type Handler struct {
 // New returns a Handler over the public APIs. Custom providers are reached
 // through httpx.NewSafeClient.
 func New(d *db.DB, emit events.Emitter) *Handler {
+	svc := newServices(getter{&http.Client{}}, DefaultEndpoints())
+	svc.setAudnexusInterval(audnexusMinInterval)
 	return &Handler{
 		d: d, emit: emit,
 		custom: getter{httpx.NewSafeClient()},
-		svc:    newServices(getter{&http.Client{}}, DefaultEndpoints()),
+		svc:    svc,
 	}
 }
 
@@ -122,6 +127,7 @@ func (h *Handler) SearchPodcasts(ctx context.Context, term string) []PodcastResu
 	}
 	results, err := h.svc.itunes.searchPodcasts(ctx, term, "")
 	if err != nil {
+		slog.Warn("itunes: podcast search failed", "error", err)
 		return nil
 	}
 	return results
@@ -144,10 +150,10 @@ func (h *Handler) FindAuthorByName(ctx context.Context, name, region string) *Au
 	return h.svc.audnexus.authorByName(ctx, name, region)
 }
 
-// SearchBooks is the quick-match book search: one provider search followed,
-// when it finds nothing, by up to q.MaxFuzzy searches with cleaned title and
-// author candidates; Audible results are ordered by how close their duration
-// is to q.Duration. A custom provider is asked once and trusted.
+// SearchBooks runs a book search: one provider search followed, when it finds
+// nothing, by up to q.MaxFuzzy searches with cleaned title and author
+// candidates; Audible results are ordered by how close their duration is to
+// q.Duration. A custom provider is asked once and trusted.
 func (h *Handler) SearchBooks(ctx context.Context, q BookQuery) []BookResult {
 	if isCustom(q.Provider) {
 		results, err := h.searchBookOnce(ctx, q)
@@ -178,7 +184,10 @@ func (h *Handler) searchBookOnce(ctx context.Context, q BookQuery) ([]BookResult
 	if q.Title == "" {
 		return nil, nil
 	}
-	results, _ := h.svc.bookProvider(q.Provider).searchBooks(ctx, q) // built-ins answer failure as no results
+	results, err := h.svc.bookProvider(q.Provider).searchBooks(ctx, q)
+	if err != nil {
+		return nil, err
+	}
 	for i := range results {
 		results[i].sanitize()
 	}

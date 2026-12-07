@@ -3,12 +3,15 @@ package metadata
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,7 +84,8 @@ func TestProviderOutputs(t *testing.T) {
 	for _, c := range []struct{ name, path, want string }{
 		{"books/google", "/api/search/books?provider=google&title=Title&author=Writer", `[{"author":"A One, B Two","cover":"https://i.test/l.jpg","description":"<b>Desc</b> text","descriptionPlain":"Desc text","genres":["Fiction","Fantasy"],"id":"g1","isbn":"9780000000001","publishedYear":"2020","publisher":"Pub","subtitle":"Sub","title":"Full Book"},{"cover":"https://i.test/z.jpg","id":"g2","isbn":"0000000002","title":"Sparse"}]`},
 		{"books/itunes", "/api/search/books?provider=itunes&title=Title&author=Writer", `[{"artistId":222,"author":"X, Y","cover":"https://a.test/600x600bb.jpg","description":"<p>Hello</p>","descriptionPlain":"Hello","genres":["Mystery"],"id":111,"publishedYear":"2019","title":"iTunes Book"},{"author":"Solo","cover":"https://a.test/600.jpg","id":112,"title":"Plain"}]`},
-		{"books/openlibrary", "/api/search/books?provider=openlibrary&title=Title&author=Writer", `[{"author":"Tolkien, Other","cover":"https://covers.openlibrary.org/b/OLID/OL1M-L.jpg","covers":["https://covers.openlibrary.org/b/id/12-L.jpg","https://covers.openlibrary.org/b/id/34-L.jpg"],"description":"Obj <b>desc</b>","descriptionPlain":"Obj desc","edition":"OL1M","first_publish_date":"1937-09-21","id":"OL1W","key":"/works/OL1W","publishedYear":"1937","title":"The Hobbit"},{"description":"Plain desc","descriptionPlain":"Plain desc","first_publish_date":"1999-01","id":"OL2W","key":"/works/OL2W","publishedYear":"1999","title":"Second"}]`},
+		{"books/openlibrary", "/api/search/books?provider=openlibrary&title=The+Hobbit&author=Tolkien", `[{"author":"Tolkien, Other","cover":"https://covers.openlibrary.org/b/OLID/OL1M-L.jpg","covers":["https://covers.openlibrary.org/b/id/12-L.jpg","https://covers.openlibrary.org/b/id/34-L.jpg"],"description":"Obj <b>desc</b>","descriptionPlain":"Obj desc","edition":"OL1M","first_publish_date":"1937-09-21","id":"OL1W","key":"/works/OL1W","publishedYear":"1937","title":"The Hobbit"}]`},
+		{"books/openlibrary-filtered", "/api/search/books?provider=openlibrary&title=Title&author=Writer", `[]`},
 		{"books/audiobookcovers", "/api/search/books?provider=audiobookcovers&title=Title&author=Writer", `[{"cover":"https://c.test/1.png"},{"cover":"https://c.test/2.png"}]`},
 		{"books/fantlab", "/api/search/books?provider=fantlab&title=Title&author=Writer", `[{"author":"Writer One, Writer Two","cover":"https://fantlab.ru/img/e.jpg","description":"Fant desc","descriptionPlain":"Fant desc","genres":["Fantasy","Epic","Heroic"],"id":12,"isbn":"978-5","publishedYear":"2021","subtitle":"Alt A","title":"Fant Title"},{"id":13,"publishedYear":"2005","title":"Second Fant"}]`},
 		{"books/audible", "/api/search/books?provider=audible&title=Title&author=Writer", `[{"abridged":true,"asin":"B000000001","author":"Auth A, Auth B","cover":"https://img.test/a.jpg","description":"<p>Sum</p>","descriptionPlain":"Sum","duration":125,"explicit":true,"genres":["Mystery"],"isbn":"9781","language":"English","narrator":"Nar","publishedYear":"2022","publisher":"PubCo","rating":"4.5","region":"us","series":[{"sequence":"1.5","series":"Saga"},{"series":"Other"}],"subtitle":"Sub","tags":["Classic"],"title":"Audible One"},{"abridged":false,"asin":"B000000002","duration":30.5,"explicit":false,"region":"uk","title":"Audible Two"}]`},
@@ -451,5 +455,515 @@ func TestTitleCandidatesOrdering(t *testing.T) {
 	got := titleCandidates("", []string{"the hobbit: an unexpected journey", "12"})
 	if len(got) != 2 || got[0] != "the hobbit" || got[1] != "12" {
 		t.Fatalf("candidates %v: want the hobbit first and the digits-only candidate last", got)
+	}
+}
+
+func TestOpenLibraryRawOutput(t *testing.T) {
+	hn := newHarness(t)
+	results, err := hn.h.searchBookOnce(context.Background(), BookQuery{Provider: "openlibrary", Title: "Title", Author: "Writer"})
+	if err != nil {
+		t.Fatalf("searchBookOnce: %v", err)
+	}
+	wantRaw := `[{"author":"Tolkien, Other","cover":"https://covers.openlibrary.org/b/OLID/OL1M-L.jpg","covers":["https://covers.openlibrary.org/b/id/12-L.jpg","https://covers.openlibrary.org/b/id/34-L.jpg"],"description":"Obj <b>desc</b>","descriptionPlain":"Obj desc","edition":"OL1M","first_publish_date":"1937-09-21","id":"OL1W","key":"/works/OL1W","publishedYear":"1937","title":"The Hobbit"},{"description":"Plain desc","descriptionPlain":"Plain desc","first_publish_date":"1999-01","id":"OL2W","key":"/works/OL2W","publishedYear":"1999","title":"Second"}]`
+	var want, got any
+	if err := json.Unmarshal([]byte(wantRaw), &want); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(results)
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(want, got) {
+		t.Errorf("openlibrary raw output differs\nwant %s\ngot  %s", wantRaw, b)
+	}
+}
+
+func TestAudibleASINFallback(t *testing.T) {
+	cases := []struct {
+		name           string
+		query          BookQuery
+		wantASINs      []string
+		wantCatalogHit bool
+		wantRegion     string
+	}{
+		{
+			name:           "10-letter title Foundation falls back to catalog",
+			query:          BookQuery{Provider: "audible", Title: "Foundation"},
+			wantASINs:      []string{"B000000001", "B000000002"},
+			wantCatalogHit: true,
+		},
+		{
+			name:           "10-letter title Neverwhere falls back to catalog",
+			query:          BookQuery{Provider: "audible", Title: "Neverwhere"},
+			wantASINs:      []string{"B000000001", "B000000002"},
+			wantCatalogHit: true,
+		},
+		{
+			name:           "10-letter title Persuasion falls back to catalog",
+			query:          BookQuery{Provider: "audible", Title: "Persuasion"},
+			wantASINs:      []string{"B000000001", "B000000002"},
+			wantCatalogHit: true,
+		},
+		{
+			name:           "unknown ASIN falls back to catalog with region",
+			query:          BookQuery{Provider: "audible.uk", Title: "Foundation", ASIN: "B000000404"},
+			wantASINs:      []string{"B000000001", "B000000002"},
+			wantCatalogHit: true,
+			wantRegion:     "region=uk",
+		},
+		{
+			name:           "known ASIN skips catalog",
+			query:          BookQuery{Provider: "audible", Title: "Foundation", ASIN: "b000000002", Region: "uk"},
+			wantASINs:      []string{"B000000002"},
+			wantCatalogHit: false,
+			wantRegion:     "region=uk",
+		},
+		{
+			name:           "unknown q.ASIN tries valid q.Title ASIN before catalog",
+			query:          BookQuery{Provider: "audible", Title: "b000000001", ASIN: "B000000404"},
+			wantASINs:      []string{"B000000001"},
+			wantCatalogHit: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hn := newHarness(t)
+			got := hn.h.SearchBooks(context.Background(), tc.query)
+			var gotASINs []string
+			for _, b := range got {
+				gotASINs = append(gotASINs, b.ASIN)
+			}
+			if !slices.Equal(gotASINs, tc.wantASINs) {
+				t.Errorf("ASINs = %v, want %v", gotASINs, tc.wantASINs)
+			}
+			reqs := hn.fake.requests()
+			catalogHit := slices.ContainsFunc(reqs, func(r string) bool {
+				return strings.Contains(r, "/audible/1.0/catalog/products")
+			})
+			if catalogHit != tc.wantCatalogHit {
+				t.Errorf("catalogHit = %v, want %v (requests: %v)", catalogHit, tc.wantCatalogHit, reqs)
+			}
+			if tc.wantRegion != "" {
+				hasRegion := slices.ContainsFunc(reqs, func(r string) bool {
+					return strings.Contains(r, "/nexus/books/") && strings.Contains(r, tc.wantRegion)
+				})
+				if !hasRegion {
+					t.Errorf("expected %q in nexus requests, got %v", tc.wantRegion, reqs)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenLibraryOmitsAuthorQueryParam(t *testing.T) {
+	hn := newHarness(t)
+	got := hn.h.SearchBooks(context.Background(), BookQuery{Provider: "openlibrary", Title: "The Hobbit", Author: "Tolkien"})
+	if len(got) != 1 || got[0].Title != "The Hobbit" {
+		t.Fatalf("results = %+v", got)
+	}
+	for _, req := range hn.fake.requests() {
+		if strings.HasPrefix(req, "GET /openlibrary/search.json") {
+			if strings.Contains(req, "author=") {
+				t.Errorf("openlibrary search.json unexpectedly included author param: %s", req)
+			}
+			if !strings.Contains(req, "title=The+Hobbit") {
+				t.Errorf("openlibrary search.json missing title param: %s", req)
+			}
+		}
+	}
+}
+
+func TestSearchBooksRouteFuzzyAndDuration(t *testing.T) {
+	hn := newHarness(t)
+	now := db.Now()
+	if _, err := hn.h.d.Exec(context.Background(), `INSERT INTO books(id,title,duration,createdAt,updatedAt) VALUES('b-dur','Dune',1860,?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hn.h.d.Exec(context.Background(), `INSERT INTO libraryItems(id,mediaId,mediaType,createdAt,updatedAt) VALUES('li-book','b-dur','book',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hn.h.d.Exec(context.Background(), `INSERT INTO podcasts(id,title,createdAt,updatedAt) VALUES('p-1','Pod',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hn.h.d.Exec(context.Background(), `INSERT INTO libraryItems(id,mediaId,mediaType,createdAt,updatedAt) VALUES('li-pod','p-1','podcast',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name       string
+		path       string
+		wantStatus int
+		check      func(t *testing.T, body []byte)
+	}{
+		{
+			name:       "fuzzy fallback via GET /api/search/books",
+			path:       "/api/search/books?provider=google&title=The+Hobbit:+An+Unexpected+Journey+%5Bmp3%5D&author=Tolkien",
+			wantStatus: http.StatusOK,
+			check: func(t *testing.T, body []byte) {
+				var got []BookResult
+				if err := json.Unmarshal(body, &got); err != nil || len(got) != 1 || got[0].Title != "The Hobbit" {
+					t.Fatalf("got %s (%v)", body, err)
+				}
+			},
+		},
+		{
+			name:       "audible duration sorting using book item id",
+			path:       "/api/search/books?provider=audible&title=Title&id=li-book",
+			wantStatus: http.StatusOK,
+			check: func(t *testing.T, body []byte) {
+				var got []BookResult
+				if err := json.Unmarshal(body, &got); err != nil || len(got) != 2 {
+					t.Fatalf("got %s (%v)", body, err)
+				}
+				if got[0].ASIN != "B000000002" || got[1].ASIN != "B000000001" {
+					t.Errorf("order = [%s, %s], want [B000000002, B000000001]", got[0].ASIN, got[1].ASIN)
+				}
+			},
+		},
+		{
+			name:       "podcast item id keeps default order",
+			path:       "/api/search/books?provider=audible&title=Title&id=li-pod",
+			wantStatus: http.StatusOK,
+			check: func(t *testing.T, body []byte) {
+				var got []BookResult
+				if err := json.Unmarshal(body, &got); err != nil || len(got) != 2 {
+					t.Fatalf("got %s (%v)", body, err)
+				}
+				if got[0].ASIN != "B000000001" || got[1].ASIN != "B000000002" {
+					t.Errorf("order = [%s, %s], want [B000000001, B000000002]", got[0].ASIN, got[1].ASIN)
+				}
+			},
+		},
+		{
+			name:       "unknown item id returns 404",
+			path:       "/api/search/books?provider=google&title=Title&id=missing",
+			wantStatus: http.StatusNotFound,
+			check: func(t *testing.T, body []byte) {
+				if !strings.Contains(string(body), `library item \"missing\" not found`) {
+					t.Errorf("body = %s", body)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := hn.do("user", http.MethodGet, tc.path, "")
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", w.Code, tc.wantStatus, w.Body)
+			}
+			tc.check(t, w.Body.Bytes())
+		})
+	}
+}
+
+func TestConcurrentDetailFetches(t *testing.T) {
+	const total = 8
+	for _, provider := range []string{"audible", "openlibrary", "fantlab"} {
+		t.Run(provider+"/bounded_and_ordered", func(t *testing.T) {
+			var inFlight, maxInFlight atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				p := r.URL.Path
+				switch {
+				case p == "/audible/1.0/catalog/products":
+					var products []string
+					for i := range total {
+						products = append(products, fmt.Sprintf(`{"asin":"B00000000%d"}`, i))
+					}
+					_, _ = fmt.Fprintf(w, `{"products":[%s]}`, strings.Join(products, ","))
+				case p == "/openlibrary/search.json":
+					var docs []string
+					for i := range total {
+						docs = append(docs, fmt.Sprintf(`{"title":"Book %d","key":"/works/OL%dW"}`, i, i))
+					}
+					_, _ = fmt.Fprintf(w, `{"docs":[%s]}`, strings.Join(docs, ","))
+				case p == "/fantlab/search-works":
+					var matches []string
+					for i := range total {
+						matches = append(matches, fmt.Sprintf(`{"work_id":%d,"work_type_id":1}`, i+1))
+					}
+					_, _ = fmt.Fprintf(w, `[%s]`, strings.Join(matches, ","))
+				default:
+					cur := inFlight.Add(1)
+					for {
+						prev := maxInFlight.Load()
+						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					defer inFlight.Add(-1)
+					// Reverse sleep so item 0 finishes after later items to prove order preservation.
+					time.Sleep(15 * time.Millisecond)
+					switch {
+					case strings.HasPrefix(p, "/nexus/books/B00000000"):
+						idx := strings.TrimPrefix(p, "/nexus/books/B00000000")
+						_, _ = fmt.Fprintf(w, `{"asin":"B00000000%s","title":"Book %s"}`, idx, idx)
+					case strings.HasPrefix(p, "/openlibrary/works/OL"):
+						idx := strings.TrimSuffix(strings.TrimPrefix(p, "/openlibrary/works/OL"), "W.json")
+						_, _ = fmt.Fprintf(w, `{"description":"Desc %s"}`, idx)
+					case strings.HasPrefix(p, "/fantlab/work/"):
+						id := strings.TrimSuffix(strings.TrimPrefix(p, "/fantlab/work/"), "/extended")
+						n, _ := strconv.Atoi(id)
+						_, _ = fmt.Fprintf(w, `{"work_id":%d,"work_name":"Book %d"}`, n, n-1)
+					default:
+						http.NotFound(w, r)
+					}
+				}
+			}))
+			defer srv.Close()
+
+			h := New(dbtest.New(t), nil)
+			h.svc = newServices(getter{&http.Client{}}, Endpoints{
+				OpenLibrary: srv.URL + "/openlibrary",
+				FantLab:     srv.URL + "/fantlab",
+				Audible:     srv.URL + "/audible/1.0/catalog/products",
+				Audnexus:    srv.URL + "/nexus",
+			})
+			got, err := h.svc.bookProvider(provider).searchBooks(context.Background(), BookQuery{Provider: provider, Title: "Test"})
+			if err != nil {
+				t.Fatalf("searchBooks: %v", err)
+			}
+			if len(got) != total {
+				t.Fatalf("len = %d, want %d", len(got), total)
+			}
+			for i, b := range got {
+				wantTitle := fmt.Sprintf("Book %d", i)
+				if b.Title != wantTitle {
+					t.Errorf("got[%d].Title = %q, want %q", i, b.Title, wantTitle)
+				}
+			}
+			if max := maxInFlight.Load(); max < 2 || max > detailFetchConcurrency {
+				t.Errorf("maxInFlight = %d, want in [2, %d]", max, detailFetchConcurrency)
+			}
+		})
+
+		t.Run(provider+"/cancel_stops_early", func(t *testing.T) {
+			var detailCalls atomic.Int32
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/audible/1.0/catalog/products":
+					var products []string
+					for i := range 20 {
+						products = append(products, fmt.Sprintf(`{"asin":"B0000000%02d"}`, i))
+					}
+					_, _ = fmt.Fprintf(w, `{"products":[%s]}`, strings.Join(products, ","))
+				case "/openlibrary/search.json":
+					var docs []string
+					for i := range 20 {
+						docs = append(docs, fmt.Sprintf(`{"title":"Book %d","key":"/works/OL%dW"}`, i, i))
+					}
+					_, _ = fmt.Fprintf(w, `{"docs":[%s]}`, strings.Join(docs, ","))
+				case "/fantlab/search-works":
+					var matches []string
+					for i := range 20 {
+						matches = append(matches, fmt.Sprintf(`{"work_id":%d,"work_type_id":1}`, i+1))
+					}
+					_, _ = fmt.Fprintf(w, `[%s]`, strings.Join(matches, ","))
+				default:
+					detailCalls.Add(1)
+					cancel()
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{}`))
+				}
+			}))
+			defer srv.Close()
+
+			h := New(dbtest.New(t), nil)
+			h.svc = newServices(getter{&http.Client{}}, Endpoints{
+				OpenLibrary: srv.URL + "/openlibrary",
+				FantLab:     srv.URL + "/fantlab",
+				Audible:     srv.URL + "/audible/1.0/catalog/products",
+				Audnexus:    srv.URL + "/nexus",
+			})
+			_, err := h.svc.bookProvider(provider).searchBooks(ctx, BookQuery{Provider: provider, Title: "Test"})
+			if err == nil {
+				t.Fatal("expected context error, got nil")
+			}
+			if calls := detailCalls.Load(); calls >= 20 {
+				t.Errorf("detailCalls = %d, expected early stop below 20", calls)
+			}
+		})
+	}
+}
+
+func TestAudnexus429Retry(t *testing.T) {
+	cases := []struct {
+		name       string
+		statusSeq  []int
+		retryAfter string
+		ctxTimeout time.Duration
+		wantOK     bool
+		wantCalls  int
+	}{
+		{
+			name:      "429 without header uses default retry and succeeds",
+			statusSeq: []int{http.StatusTooManyRequests, http.StatusOK},
+			wantOK:    true,
+			wantCalls: 2,
+		},
+		{
+			name:       "429 with Retry-After 1s succeeds on retry",
+			statusSeq:  []int{http.StatusTooManyRequests, http.StatusOK},
+			retryAfter: "1",
+			wantOK:     true,
+			wantCalls:  2,
+		},
+		{
+			name:      "429 twice stops after 1 retry",
+			statusSeq: []int{http.StatusTooManyRequests, http.StatusTooManyRequests, http.StatusOK},
+			wantOK:    false,
+			wantCalls: 2,
+		},
+		{
+			name:       "429 Retry-After respects ctx.Done",
+			statusSeq:  []int{http.StatusTooManyRequests, http.StatusOK},
+			retryAfter: "60",
+			ctxTimeout: 40 * time.Millisecond,
+			wantOK:     false,
+			wantCalls:  1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := int(calls.Add(1)) - 1
+				status := http.StatusOK
+				if n < len(tc.statusSeq) {
+					status = tc.statusSeq[n]
+				}
+				if status == http.StatusTooManyRequests {
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"asin":"B000000001","title":"Recovered"}`))
+			}))
+			defer srv.Close()
+
+			nexus := audnexus{
+				getter:       getter{&http.Client{}},
+				base:         srv.URL,
+				limiter:      &rateLimiter{},
+				defaultRetry: 20 * time.Millisecond,
+			}
+			ctx := context.Background()
+			if tc.ctxTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.ctxTimeout)
+				defer cancel()
+			}
+			start := time.Now()
+			book, ok, err := nexus.book(ctx, "B000000001", "us")
+			elapsed := time.Since(start)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v (err=%v)", ok, tc.wantOK, err)
+			}
+			if tc.wantOK && book.Title != "Recovered" {
+				t.Errorf("title = %q, want Recovered", book.Title)
+			}
+			if int(calls.Load()) != tc.wantCalls {
+				t.Errorf("calls = %d, want %d", calls.Load(), tc.wantCalls)
+			}
+			if tc.ctxTimeout > 0 && elapsed > 500*time.Millisecond {
+				t.Errorf("elapsed = %v, expected prompt cancellation", elapsed)
+			}
+		})
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	cases := []struct {
+		header string
+		want   time.Duration
+	}{
+		{"", 5 * time.Second},
+		{"abc", 5 * time.Second},
+		{"0", 5 * time.Second},
+		{"-2", 5 * time.Second},
+		{" 3 ", 3 * time.Second},
+		{"120", 30 * time.Second},
+	}
+	for _, tc := range cases {
+		if got := parseRetryAfter(tc.header, 5*time.Second, 30*time.Second); got != tc.want {
+			t.Errorf("parseRetryAfter(%q) = %v, want %v", tc.header, got, tc.want)
+		}
+	}
+}
+
+func TestAudnexusRateLimiter(t *testing.T) {
+	h := New(dbtest.New(t), nil)
+	if h.svc.audnexus.limiter.minInterval != 150*time.Millisecond {
+		t.Fatalf("default minInterval = %v, want 150ms", h.svc.audnexus.limiter.minInterval)
+	}
+
+	hn := newHarness(t)
+	hn.h.svc.setAudnexusInterval(30 * time.Millisecond)
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(func() {
+			if _, ok, _ := hn.h.svc.audnexus.book(context.Background(), "B000000001", "us"); !ok {
+				t.Error("expected book ok=true")
+			}
+		})
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Errorf("3 limited calls finished in %v, expected >= 50ms", elapsed)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := hn.h.svc.audnexus.limiter.wait(ctx); err == nil {
+		t.Error("expected error from wait on cancelled context")
+	}
+}
+
+func TestCoverSearchBuiltInProviderErrors(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream down", http.StatusInternalServerError)
+	}))
+	defer failing.Close()
+
+	for _, provider := range []string{"google", "itunes", "openlibrary", "fantlab", "audiobookcovers", "audible"} {
+		t.Run(provider, func(t *testing.T) {
+			hn := newHarness(t)
+			f := failing.URL
+			hn.h.svc = newServices(getter{&http.Client{}}, Endpoints{
+				Google:          f + "/google",
+				ITunes:          f + "/itunes",
+				OpenLibrary:     f + "/openlibrary",
+				FantLab:         f + "/fantlab",
+				Audible:         f + "/audible",
+				Audnexus:        f + "/nexus",
+				AudiobookCovers: f + "/abc",
+			})
+
+			got := collect(t, hn.h, CoverRequest{RequestID: "err-" + provider, Title: "Title", Provider: provider})
+			wantPrefix := fmt.Sprintf(`cover_search_provider_error {"requestId":"err-%s","provider":%q,"error":"provider returned HTTP 500"}`, provider, provider)
+			if len(got) != 2 || got[0] != fmt.Sprintf(`cover_search_complete {"requestId":"err-%s"}`, provider) || got[1] != wantPrefix {
+				t.Errorf("socket events = %q, want complete + %q", got, wantPrefix)
+			}
+
+			// Search route still treats failing built-in provider as empty list [].
+			w := hn.do("user", http.MethodGet, "/api/search/books?provider="+provider+"&title=Title", "")
+			if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "[]" {
+				t.Errorf("GET /api/search/books = %d %s, want 200 []", w.Code, w.Body)
+			}
+
+			// HTTP covers route still returns 200 with empty results.
+			cw := hn.do("user", http.MethodGet, "/api/search/covers?provider="+provider+"&title=Title", "")
+			if cw.Code != http.StatusOK || strings.TrimSpace(cw.Body.String()) != `{"results":[]}` {
+				t.Errorf("GET /api/search/covers = %d %s, want 200 {\"results\":[]}", cw.Code, cw.Body)
+			}
+		})
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -102,7 +103,8 @@ func (p itunes) searchBooks(ctx context.Context, q BookQuery) ([]BookResult, err
 	}
 	items, err := p.search(ctx, q.Title, "audiobook", "")
 	if err != nil {
-		return nil, nil // a failing provider is an empty answer
+		slog.Warn("itunes: book search failed", "error", err)
+		return nil, err
 	}
 	var out []BookResult
 	for _, item := range items {
