@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,12 +48,13 @@ type Handler struct {
 
 	maxExtractBytes int64 // test override for apply extraction cap; 0 uses maxArchiveBytes
 
-	mu       sync.Mutex // guards the fields below
-	dir      string     // the folder the archives live in
-	backups  []Backup   // sorted by CreatedAt
-	cron     *cron.Cron
-	closed   bool
-	createMu sync.Mutex // serializes Create() so same-minute backups do not collide on filenames
+	mu          sync.Mutex // guards the fields below
+	dir         string     // the folder the archives live in
+	backups     []Backup   // sorted by CreatedAt
+	cron        *cron.Cron
+	closed      bool
+	configureMu sync.Mutex // serializes configure() and Close() so concurrent calls never orphan a cron
+	createMu    sync.Mutex // serializes Create() so same-minute backups do not collide on filenames
 }
 
 // New loads the backups in the configured folder and starts the schedule.
@@ -72,8 +74,11 @@ func New(store *settings.Store, cfg config.Config, getenv func(string) string, e
 	return h, nil
 }
 
-// Close stops the schedule, waiting for a running scheduled backup.
+// Close stops the schedule, waiting for any in-flight configure or running
+// scheduled backup.
 func (h *Handler) Close() {
+	h.configureMu.Lock()
+	defer h.configureMu.Unlock()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -92,6 +97,8 @@ func (h *Handler) Close() {
 // changes) and schedule (restarted). An invalid schedule is logged and leaves
 // automatic backups off.
 func (h *Handler) configure(server settings.Server) error {
+	h.configureMu.Lock()
+	defer h.configureMu.Unlock()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -215,17 +222,16 @@ func (h *Handler) put(b Backup, keep int) (expired []Backup) {
 func (h *Handler) Create(ctx context.Context) (Backup, error) {
 	h.createMu.Lock()
 	defer h.createMu.Unlock()
-	before := len(h.list())
 	slog.Info("[BackupManager] Running Backup") // BackupManager.js:335
-	b, err := h.create(ctx)
+	b, removed, err := h.create(ctx)
 	if err != nil {
 		slog.Error("[BackupManager] Backup Failed", "error", err) // BackupManager.js:356
 		h.notifyEvent(ctx, "onBackupFailed", map[string]any{"errorMsg": err.Error()})
 		return Backup{}, err
 	}
 	slog.Info("[BackupManager] Backup successful", "id", b.ID) // BackupManager.js:366
-	var removedOldest any = "false"                            // NotificationManager.js:62: removedOldest || 'false'
-	if before >= h.keep() {
+	var removedOldest any = "false"                            // NotificationManager.js:69: removedOldest || 'false'
+	if removed {
 		removedOldest = true
 	}
 	h.notifyEvent(ctx, "onBackupCompleted", map[string]any{"completionTime": b.CreatedAt, "backupPath": b.FullPath, "backupSize": b.FileSize, "backupCount": len(h.list()), "removedOldest": removedOldest})
@@ -240,7 +246,7 @@ func (h *Handler) notifyEvent(ctx context.Context, event string, data map[string
 	}
 }
 
-func (h *Handler) create(ctx context.Context) (Backup, error) {
+func (h *Handler) create(ctx context.Context) (Backup, bool, error) {
 	server := h.settings.Server()
 	now := time.Now()
 	id := now.Format("2006-01-02T1504")
@@ -251,26 +257,30 @@ func (h *Handler) create(ctx context.Context) (Backup, error) {
 	_ = os.Remove(snapshot) // a leftover of a crashed backup
 	defer os.Remove(snapshot)
 	if err := vacuumInto(ctx, filepath.Join(h.cfg.ConfigPath, dbEntry), snapshot); err != nil {
-		return Backup{}, fmt.Errorf("snapshot database: %w", err)
+		return Backup{}, false, fmt.Errorf("snapshot database: %w", err)
 	}
 	dirs := h.cfg.Dirs()
-	size, err := writeArchive(b, snapshot, dirs.Items, dirs.Authors)
-	if err == nil && server.MaxBackupSize > 0 && float64(size) > server.MaxBackupSize*1_000_000_000 { // 0 is unlimited: BackupManager.js:46
-		err = fmt.Errorf("backup exceeds configured maximum size")
+	var maxBytes int64
+	if server.MaxBackupSize > 0 { // 0 is unlimited: BackupManager.js:46
+		limit := server.MaxBackupSize * 1_000_000_000
+		if limit < float64(math.MaxInt64) {
+			maxBytes = max(1, int64(limit))
+		}
 	}
-	if err != nil {
+	if err := writeArchive(b, snapshot, dirs.Items, dirs.Authors, maxBytes); err != nil {
 		_ = os.Remove(b.FullPath)
-		return Backup{}, err
+		return Backup{}, false, err
 	}
 	info, err := os.Stat(b.FullPath)
 	if err != nil {
-		return Backup{}, err
+		return Backup{}, false, err
 	}
 	b.FileSize = info.Size()
-	for _, old := range h.put(b, h.keep()) {
+	expired := h.put(b, h.keep())
+	for _, old := range expired {
 		h.removeFile(old)
 	}
-	return b, nil
+	return b, len(expired) > 0, nil
 }
 
 // vacuumInto writes a consistent snapshot of the database file, committed WAL

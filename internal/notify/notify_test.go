@@ -355,3 +355,35 @@ func TestRender(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupCompletedRendersRemovedOldest(t *testing.T) {
+	a := newApprise(t)
+	e := newEnv(t, a.URL)
+	ev, ok := eventNamed("onBackupCompleted")
+	if !ok {
+		t.Fatal("onBackupCompleted missing from catalogue")
+	}
+	e.create(`{"eventName":"onBackupCompleted","urls":["discord://t"],"titleTemplate":` +
+		`"` + ev.Defaults.Title + `","bodyTemplate":"Count: {{backupCount}}, Removed Oldest: {{removedOldest}}","enabled":true}`)
+
+	if err := e.h.TriggerEvent(context.Background(), "onBackupCompleted", map[string]any{
+		"backupCount": 1, "removedOldest": "false",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.h.TriggerEvent(context.Background(), "onBackupCompleted", map[string]any{
+		"backupCount": 1, "removedOldest": true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := a.received()
+	if len(got) != 2 {
+		t.Fatalf("got %d payloads, want 2", len(got))
+	}
+	if got[0].Body != "Count: 1, Removed Oldest: false" {
+		t.Errorf("false body = %q, want %q", got[0].Body, "Count: 1, Removed Oldest: false")
+	}
+	if got[1].Body != "Count: 1, Removed Oldest: true" {
+		t.Errorf("true body = %q, want %q", got[1].Body, "Count: 1, Removed Oldest: true")
+	}
+}

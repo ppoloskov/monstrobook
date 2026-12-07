@@ -34,15 +34,37 @@ type Backup struct {
 	ServerVersion string  `json:"serverVersion"`
 }
 
+var errBackupTooLarge = errors.New("backup exceeds configured maximum size")
+
+type limitWriter struct {
+	w        io.Writer
+	written  int64
+	maxBytes int64
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	if l.maxBytes > 0 && int64(len(p)) > l.maxBytes-l.written {
+		return 0, errBackupTooLarge
+	}
+	n, err := l.w.Write(p)
+	l.written += int64(n)
+	return n, err
+}
+
 // writeArchive creates the zip of b: the database snapshot, the item and author
-// metadata folders and the details file upstream reads back. It returns the
-// uncompressed bytes of the files it stored (details excluded).
-func writeArchive(b Backup, snapshot, itemsDir, authorsDir string) (written int64, err error) {
+// metadata folders and the details file upstream reads back. When maxBytes is
+// positive, writing stops mid-stream with errBackupTooLarge as soon as the
+// output would exceed maxBytes, and any partial archive file is removed.
+func writeArchive(b Backup, snapshot, itemsDir, authorsDir string, maxBytes int64) error {
 	out, err := os.Create(b.FullPath)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	zw := zip.NewWriter(out)
+	var dst io.Writer = out
+	if maxBytes > 0 {
+		dst = &limitWriter{w: out, maxBytes: maxBytes}
+	}
+	zw := zip.NewWriter(dst)
 	add := func(path, name string) error {
 		f, err := os.Open(path)
 		if err != nil {
@@ -53,8 +75,7 @@ func writeArchive(b Backup, snapshot, itemsDir, authorsDir string) (written int6
 		if err != nil {
 			return err
 		}
-		n, err := io.Copy(w, f)
-		written += n
+		_, err = io.Copy(w, f)
 		return err
 	}
 	addTree := func(root, name string) error {
@@ -89,7 +110,16 @@ func writeArchive(b Backup, snapshot, itemsDir, authorsDir string) (written int6
 			_, err = fmt.Fprintf(w, "%s\n%s\n%d\n%s", b.ID, key, b.CreatedAt, b.ServerVersion)
 		}
 	}
-	return written, errors.Join(err, zw.Close(), out.Close())
+	if err != nil {
+		_ = out.Close()
+		_ = os.Remove(b.FullPath)
+		return err
+	}
+	if err = errors.Join(zw.Close(), out.Close()); err != nil {
+		_ = os.Remove(b.FullPath)
+		return err
+	}
+	return nil
 }
 
 // readBackup reads the details of an archive. The messages are upstream's

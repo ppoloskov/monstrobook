@@ -4,8 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"monstrobook/internal/auth"
@@ -406,5 +409,73 @@ func TestClosePreventsConfigureRestartAndCreateSerializes(t *testing.T) {
 	e.h.mu.Unlock()
 	if c != nil {
 		t.Fatal("configure restarted cron after Close()")
+	}
+}
+
+func TestWriteArchiveStreamingMaxBytes(t *testing.T) {
+	dir := t.TempDir()
+	snapshot := filepath.Join(dir, "absdatabase.sqlite")
+	payload := make([]byte, 256<<10)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snapshot, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "too-big.audiobookshelf")
+	b := Backup{ID: "too-big", Key: ptr("sqlite"), FullPath: out, CreatedAt: 1000, ServerVersion: version.Server}
+
+	err := writeArchive(b, snapshot, filepath.Join(dir, "items"), filepath.Join(dir, "authors"), 1024)
+	if !errors.Is(err, errBackupTooLarge) {
+		t.Fatalf("writeArchive(maxBytes=1024) = %v, want errBackupTooLarge", err)
+	}
+	if _, statErr := os.Stat(out); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("partial archive still exists: stat err = %v", statErr)
+	}
+
+	okOut := filepath.Join(dir, "unlimited.audiobookshelf")
+	b.FullPath = okOut
+	if err := writeArchive(b, snapshot, filepath.Join(dir, "items"), filepath.Join(dir, "authors"), 0); err != nil {
+		t.Fatalf("writeArchive(maxBytes=0) = %v", err)
+	}
+	if _, statErr := os.Stat(okOut); statErr != nil {
+		t.Fatalf("unlimited archive missing: %v", statErr)
+	}
+}
+
+func TestConcurrentConfigureAndSundaySchedule(t *testing.T) {
+	e := newEnv(t, nil)
+
+	// Sunday 7 schedule is accepted by backup's cronspec scheduler.
+	e.setServer(func(s *settings.Server) { s.BackupSchedule = "0 3 * * 7" })
+	e.h.mu.Lock()
+	c := e.h.cron
+	e.h.mu.Unlock()
+	if c == nil {
+		t.Fatal("Sunday 7 backup schedule was not started")
+	}
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			sched := settings.BackupSchedule("*/5 * * * *")
+			if n%3 == 0 {
+				sched = ""
+			}
+			if err := e.h.configure(settings.Server{BackupPath: e.dir, BackupSchedule: sched}); err != nil {
+				t.Errorf("configure %d: %v", n, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	e.h.Close()
+	e.h.mu.Lock()
+	afterClose := e.h.cron
+	e.h.mu.Unlock()
+	if afterClose != nil {
+		t.Fatal("cron non-nil after Close()")
 	}
 }
