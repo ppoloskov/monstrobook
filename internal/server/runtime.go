@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
+
+	"github.com/robfig/cron/v3"
 
 	"monstrobook/internal/admin"
 	"monstrobook/internal/auth"
@@ -15,6 +18,7 @@ import (
 	"monstrobook/internal/backup"
 	"monstrobook/internal/browse"
 	"monstrobook/internal/config"
+	"monstrobook/internal/cronspec"
 	"monstrobook/internal/db"
 	"monstrobook/internal/events"
 	"monstrobook/internal/filterdata"
@@ -39,16 +43,17 @@ import (
 // on restore; the realtime hub and the database are owned by the Manager.
 // It implements realtime.Backend.
 type Runtime struct {
-	cfg      config.Config
-	data     *db.DB
-	settings *settings.Store
-	auth     *auth.Service
-	hub      *realtime.Hub
-	scanner  *scan.Scanner
-	metadata *metadata.Handler
-	playback *playback.Handler
-	handler  http.Handler
-	closers  []func() // domain Close methods, in construction order
+	cfg         config.Config
+	data        *db.DB
+	settings    *settings.Store
+	auth        *auth.Service
+	hub         *realtime.Hub
+	scanner     *scan.Scanner
+	metadata    *metadata.Handler
+	playback    *playback.Handler
+	handler     http.Handler
+	cleanupCron *cron.Cron
+	closers     []func() // domain Close methods, in construction order
 }
 
 // newRuntime allocates the domains over data. It starts no background work
@@ -83,6 +88,7 @@ func (rt *Runtime) build(getenv func(string) string, restore backup.Restore) (er
 	rt.own(podcasts.Close)
 	rt.scanner = scan.New(rt.data, rt.settings, emit, filters, cfg, lists.AnnouncePlaylists)
 	rt.own(rt.scanner.Close)
+	podcasts.SetWatchIgnore(rt.scanner.IgnoreDir)
 	refreshWatchers := func() {
 		if err := rt.scanner.Refresh(ctx); err != nil {
 			logging.Errorf("[Server] refresh watchers and schedules: %v", err)
@@ -133,11 +139,15 @@ func (rt *Runtime) build(getenv func(string) string, restore backup.Restore) (er
 	toolbox := tools.New(rt.data, cfg, emit)
 	rt.own(toolbox.Close)
 
-	// Settings changes reach the running server (log level, watchers and
-	// schedules); backup follows them itself.
+	// Settings changes reach the running server (log level, watcher toggle);
+	// backup follows them itself.
+	var disableWatcher atomic.Bool
+	disableWatcher.Store(rt.settings.Server().ScannerDisableWatcher)
 	rt.settings.OnChange(func(server settings.Server) {
 		logging.Default().SetLevel(logging.Level(server.LogLevel))
-		refreshWatchers()
+		if disableWatcher.Swap(server.ScannerDisableWatcher) != server.ScannerDisableWatcher {
+			refreshWatchers()
+		}
 	})
 	logging.Default().SetSocketSink(func(socketID string, entry logging.Entry) {
 		rt.hub.EmitSocket(socketID, "log", entry)
@@ -159,17 +169,51 @@ func (rt *Runtime) build(getenv func(string) string, restore backup.Restore) (er
 // own registers a domain's Close; Close runs them in reverse order.
 func (rt *Runtime) own(closer func()) { rt.closers = append(rt.closers, closer) }
 
-// start begins the background work: expired session cleanup, scanner watchers
-// and schedules.
-func (rt *Runtime) start(ctx context.Context) error {
+// Daily auth maintenance schedule matching upstream CronManager.js:42-50.
+const authCleanupSchedule = "30 0 * * *"
+
+func (rt *Runtime) cleanupAuth(ctx context.Context) {
 	if deleted, err := rt.auth.CleanupExpiredSessions(ctx); err != nil {
-		logging.Errorf("[Server] cleanup expired sessions: %v", err)
+		slog.Error("cleanup expired sessions", "error", err)
 	} else if deleted > 0 {
 		slog.Info("cleaned up expired sessions", "count", deleted)
 	}
+	if deactivated, err := rt.auth.DeactivateExpiredAPIKeys(ctx); err != nil {
+		slog.Error("deactivate expired api keys", "error", err)
+	} else if deactivated > 0 {
+		slog.Info("deactivated expired api keys", "count", deactivated)
+	}
+}
+
+// start begins the background work: expired session/API-key cleanup, scanner
+// watchers and schedules, and the daily maintenance cron.
+func (rt *Runtime) start(ctx context.Context) error {
+	rt.cleanupAuth(ctx)
 	if err := rt.scanner.Start(ctx); err != nil {
 		return fmt.Errorf("start scanner: %w", err)
 	}
+	if err := rt.startCleanupCron(ctx); err != nil {
+		return fmt.Errorf("start auth cleanup cron: %w", err)
+	}
+	return nil
+}
+
+func (rt *Runtime) startCleanupCron(ctx context.Context) error {
+	cronCtx, cancel := context.WithCancel(ctx)
+	c := cronspec.New()
+	if _, err := c.AddFunc(authCleanupSchedule, func() {
+		rt.cleanupAuth(cronCtx)
+	}); err != nil {
+		cancel()
+		return err
+	}
+	c.Start()
+	rt.cleanupCron = c
+	rt.own(func() {
+		cancel()
+		<-c.Stop().Done()
+		rt.cleanupCron = nil
+	})
 	return nil
 }
 

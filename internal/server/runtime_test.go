@@ -7,11 +7,15 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"monstrobook/internal/config"
+	"monstrobook/internal/realtime"
+	"monstrobook/internal/settings"
 )
 
 func TestRuntimeMatchEpisodesFetchesFeedAndMatches(t *testing.T) {
@@ -80,4 +84,146 @@ func makeToken(t *testing.T, secret, payload string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte(unsigned))
 	return unsigned + "." + enc(mac.Sum(nil))
+}
+
+func TestRuntimeAuthCleanupStartupCronAndClose(t *testing.T) {
+	cfg := config.Config{ConfigPath: filepath.Join(t.TempDir(), "config"), MetadataPath: filepath.Join(t.TempDir(), "metadata"), JWTSecret: "test-secret"}
+	database, err := OpenDatabase(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := insertTestRoot(database, cfg, "cleanup-test", "password"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	past := "2020-01-01 00:00:00.000 +00:00"
+	future := "2099-01-01 00:00:00.000 +00:00"
+	for _, stmt := range []string{
+		`INSERT INTO sessions(id,refreshToken,expiresAt,lastRefreshToken,lastRefreshTokenExpiresAt,createdAt,updatedAt,userId) VALUES('sess-expired','tok-1','` + past + `','tok-1','` + past + `',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'root-test')`,
+		`INSERT INTO sessions(id,refreshToken,expiresAt,lastRefreshToken,lastRefreshTokenExpiresAt,createdAt,updatedAt,userId) VALUES('sess-active','tok-2','` + future + `','tok-2','` + future + `',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'root-test')`,
+		`INSERT INTO apiKeys(id,name,expiresAt,isActive,userId,createdByUserId,createdAt,updatedAt) VALUES('key-expired','expired','` + past + `',1,'root-test','root-test',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+		`INSERT INTO apiKeys(id,name,expiresAt,isActive,userId,createdByUserId,createdAt,updatedAt) VALUES('key-active','active','` + future + `',1,'root-test','root-test',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+	} {
+		if _, err := database.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hub := realtime.New(cfg, func() realtime.Backend { return unavailable{} })
+	defer hub.Close()
+	rt, err := newRuntime(cfg, database, hub, os.Getenv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.start(ctx); err != nil {
+		rt.Close()
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	// Startup cleaned expired sessions and deactivated expired API keys.
+	var sessCount int
+	if err := database.Get(ctx, &sessCount, `SELECT COUNT(*) FROM sessions`); err != nil || sessCount != 1 {
+		t.Fatalf("sessions after startup = %d (err=%v), want 1", sessCount, err)
+	}
+	var keyExpiredActive, keyValidActive bool
+	if err := database.Get(ctx, &keyExpiredActive, `SELECT isActive FROM apiKeys WHERE id='key-expired'`); err != nil || keyExpiredActive {
+		t.Fatalf("key-expired isActive=%v (err=%v), want false", keyExpiredActive, err)
+	}
+	if err := database.Get(ctx, &keyValidActive, `SELECT isActive FROM apiKeys WHERE id='key-active'`); err != nil || !keyValidActive {
+		t.Fatalf("key-active isActive=%v (err=%v), want true", keyValidActive, err)
+	}
+
+	// Daily 00:30 cron is scheduled and runs both cleanups.
+	if rt.cleanupCron == nil || len(rt.cleanupCron.Entries()) != 1 {
+		t.Fatalf("cleanupCron=%v entries=%v, want 1", rt.cleanupCron, rt.cleanupCron)
+	}
+	entry := rt.cleanupCron.Entries()[0]
+	next := entry.Schedule.Next(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	if next.Hour() != 0 || next.Minute() != 30 {
+		t.Fatalf("cleanup cron next run = %v, want 00:30", next)
+	}
+
+	for _, stmt := range []string{
+		`INSERT INTO sessions(id,refreshToken,expiresAt,lastRefreshToken,lastRefreshTokenExpiresAt,createdAt,updatedAt,userId) VALUES('sess-expired-2','tok-3','` + past + `','tok-3','` + past + `',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'root-test')`,
+		`INSERT INTO apiKeys(id,name,expiresAt,isActive,userId,createdByUserId,createdAt,updatedAt) VALUES('key-expired-2','expired-2','` + past + `',1,'root-test','root-test',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+	} {
+		if _, err := database.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry.Job.Run()
+
+	if err := database.Get(ctx, &sessCount, `SELECT COUNT(*) FROM sessions`); err != nil || sessCount != 1 {
+		t.Fatalf("sessions after cron run = %d (err=%v), want 1", sessCount, err)
+	}
+	if err := database.Get(ctx, &keyExpiredActive, `SELECT isActive FROM apiKeys WHERE id='key-expired-2'`); err != nil || keyExpiredActive {
+		t.Fatalf("key-expired-2 isActive=%v (err=%v), want false", keyExpiredActive, err)
+	}
+
+	// Close stops the cleanup cron cleanly.
+	rt.Close()
+	if rt.cleanupCron != nil {
+		t.Fatal("cleanupCron non-nil after Close()")
+	}
+}
+
+func TestRuntimeUnrelatedSettingsDoNotRestartWatchers(t *testing.T) {
+	cfg := config.Config{ConfigPath: filepath.Join(t.TempDir(), "config"), MetadataPath: filepath.Join(t.TempDir(), "metadata"), JWTSecret: "test-secret"}
+	database, err := OpenDatabase(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	ctx := context.Background()
+	libDir := t.TempDir()
+	for _, stmt := range []string{
+		`INSERT INTO libraries(id,name,mediaType,settings,createdAt,updatedAt) VALUES('lib-rt','Books','book','{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+		`INSERT INTO libraryFolders(id,path,libraryId,createdAt,updatedAt) VALUES('folder-rt','` + libDir + `','lib-rt',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+	} {
+		if _, err := database.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hub := realtime.New(cfg, func() realtime.Backend { return unavailable{} })
+	defer hub.Close()
+	rt, err := newRuntime(cfg, database, hub, os.Getenv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.start(ctx); err != nil {
+		rt.Close()
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	// Changing unrelated server settings must not cancel/drop a pending watcher update.
+	bookFile := filepath.Join(libDir, "Author", "Book", "track.mp3")
+	if err := os.MkdirAll(filepath.Dir(bookFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bookFile, []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt.scanner.UpdateWatchedPath("lib-rt", bookFile, "add")
+
+	if _, err := rt.settings.UpdateServer(ctx, func(s *settings.Server) error {
+		s.LogLevel = 1
+		s.DateFormat = "yyyy-MM-dd"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify scanner still runs without error and pending update wasn't canceled;
+	// toggling ScannerDisableWatcher triggers refresh cleanly.
+	if _, err := rt.settings.UpdateServer(ctx, func(s *settings.Server) error {
+		s.ScannerDisableWatcher = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

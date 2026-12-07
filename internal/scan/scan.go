@@ -21,6 +21,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/robfig/cron/v3"
+
 	"monstrobook/internal/config"
 	"monstrobook/internal/db"
 	"monstrobook/internal/events"
@@ -52,9 +54,17 @@ type Scanner struct {
 	wg     sync.WaitGroup
 	opMu   sync.Mutex // serializes Start, Refresh, and watcher stop in Close
 
+	ignoreMu    sync.Mutex // guards ignoredDirs
+	ignoredDirs map[string]int
+
+	libWatchers map[string]*libWatcher // guarded by opMu
+	crons       *cron.Cron             // guarded by opMu
+	cronSpecs   map[string]string      // guarded by opMu
+	watchDis    bool                   // last global ScannerDisableWatcher seen; guarded by opMu
+
 	mu     sync.Mutex
 	runs   map[string]*run    // the running scan of each library
-	stop   context.CancelFunc // ends the watchers and schedules of Start
+	stop   context.CancelFunc // ends the watcher worker of Start
 	watch  *watcher
 	closed bool
 }
@@ -173,6 +183,15 @@ func (s *Scanner) Close() {
 	}
 
 	s.opMu.Lock()
+	for id, lw := range s.libWatchers {
+		lw.stop()
+		delete(s.libWatchers, id)
+	}
+	if s.crons != nil {
+		<-s.crons.Stop().Done()
+		s.crons = nil
+	}
+	s.cronSpecs = nil
 	s.mu.Lock()
 	stop := s.stop
 	s.stop = nil

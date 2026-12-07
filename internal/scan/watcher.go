@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -209,19 +210,18 @@ func (w *watcher) fire() {
 	}
 	updates, task := w.pending, w.task
 	w.pending, w.task, w.being = nil, nil, map[string]bool{}
-	w.mu.Unlock()
-	switch {
-	case task == nil:
-	case len(updates) == 0:
-		w.s.emit.TaskFinished(task.Described("No files to scan", "MessageTaskNoFilesToScan").Finished())
-	default:
-		w.mu.Lock()
+	if task != nil && len(updates) > 0 {
 		w.waiting = append(w.waiting, batch{updates, *task})
 		w.mu.Unlock()
 		select {
 		case w.queue <- struct{}{}:
 		default:
 		}
+		return
+	}
+	w.mu.Unlock()
+	if task != nil {
+		w.s.emit.TaskFinished(task.Described("No files to scan", "MessageTaskNoFilesToScan").Finished())
 	}
 }
 
@@ -229,9 +229,23 @@ func (w *watcher) fire() {
 func (w *watcher) work() {
 	defer func() {
 		w.mu.Lock()
+		if w.timer != nil {
+			w.timer.Stop()
+		}
+		for _, t := range w.fsTimers {
+			t.Stop()
+		}
+		clear(w.fsTimers)
+		pendingTask := w.task
+		w.task = nil
+		w.pending = nil
+		w.being = map[string]bool{}
 		rem := w.waiting
 		w.waiting = nil
 		w.mu.Unlock()
+		if pendingTask != nil {
+			w.s.emit.TaskFinished(pendingTask.Described("Task canceled by user", "MessageTaskCanceledByUser").Finished())
+		}
 		for _, b := range rem {
 			w.s.emit.TaskFinished(b.task.Described("Task canceled by user", "MessageTaskCanceledByUser").Finished())
 		}
@@ -324,6 +338,68 @@ func (s *Scanner) UpdateWatchedPath(libraryID, watchedPath, kind string) {
 	}
 }
 
+// IgnoreDir suppresses fsnotify watcher events for dir and its descendants
+// until the returned closure is called. Nested calls are reference-counted,
+// and the returned closure is idempotent.
+func (s *Scanner) IgnoreDir(dir string) func() {
+	if dir == "" {
+		return func() {}
+	}
+	clean := filepath.Clean(dir)
+	s.ignoreMu.Lock()
+	if s.ignoredDirs == nil {
+		s.ignoredDirs = map[string]int{}
+	}
+	s.ignoredDirs[clean]++
+	s.ignoreMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.ignoreMu.Lock()
+			defer s.ignoreMu.Unlock()
+			if n := s.ignoredDirs[clean]; n <= 1 {
+				delete(s.ignoredDirs, clean)
+			} else {
+				s.ignoredDirs[clean] = n - 1
+			}
+		})
+	}
+}
+
+func (s *Scanner) isDirIgnored(path string) bool {
+	clean := filepath.Clean(path)
+	s.ignoreMu.Lock()
+	defer s.ignoreMu.Unlock()
+	for dir := range s.ignoredDirs {
+		if clean == dir || strings.HasPrefix(clean, dir+string(filepath.Separator)) || dir == string(filepath.Separator) {
+			return true
+		}
+	}
+	return false
+}
+
+type libWatcher struct {
+	wl     watchedLibrary
+	roots  []string
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (lw *libWatcher) stop() {
+	lw.cancel()
+	<-lw.done
+}
+
+type desiredLib struct {
+	wl    watchedLibrary
+	roots []string
+}
+
+type desiredCron struct {
+	name, spec string
+}
+
 // Start watches the library folders and runs the cron schedules until Close or
 // Refresh. A folder that cannot be watched and a library cron that does not
 // parse are logged and skipped.
@@ -334,6 +410,48 @@ func (s *Scanner) Start(ctx context.Context) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	return s.startLocked(ctx, false)
+}
+
+func (s *Scanner) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *Scanner) loadDesiredState(ctx context.Context) (desiredWatch map[string]desiredLib, desiredCrons map[string]desiredCron, disableAll bool, disabledLibs map[string]string, err error) {
+	var rows []db.Library
+	if err := s.db.Select(ctx, &rows, `SELECT * FROM libraries`); err != nil {
+		return nil, nil, false, nil, err
+	}
+	disableAll = s.settings.Server().ScannerDisableWatcher
+	desiredWatch = map[string]desiredLib{}
+	desiredCrons = map[string]desiredCron{}
+	disabledLibs = map[string]string{}
+	for _, row := range rows {
+		lib := s.libraryOf(row)
+		if spec := strings.TrimSpace(lib.cron); spec != "" {
+			desiredCrons[lib.id] = desiredCron{name: lib.name, spec: spec}
+		}
+		if disableAll || lib.disableWatcher {
+			if !disableAll {
+				disabledLibs[lib.id] = lib.name
+			}
+			continue
+		}
+		folders, err := s.folders(ctx, lib.id)
+		if err != nil {
+			return nil, nil, false, nil, err
+		}
+		wl := watchedLibrary{id: lib.id, name: lib.name}
+		roots := make([]string, 0, len(folders))
+		for _, f := range folders {
+			root := filepath.Clean(db.Val(f.Path))
+			wl.folders = append(wl.folders, watchedFolder{id: f.ID, path: filepath.ToSlash(root)})
+			roots = append(roots, root)
+		}
+		desiredWatch[lib.id] = desiredLib{wl: wl, roots: roots}
+	}
+	return desiredWatch, desiredCrons, disableAll, disabledLibs, nil
 }
 
 func (s *Scanner) startLocked(ctx context.Context, ignoreClosed bool) error {
@@ -352,91 +470,190 @@ func (s *Scanner) startLocked(ctx context.Context, ignoreClosed bool) error {
 	base := s.baseCtx()
 	s.mu.Unlock()
 
-	var rows []db.Library
-	if err := s.db.Select(ctx, &rows, `SELECT * FROM libraries`); err != nil {
-		return err
-	}
-	fsw, err := fsnotify.NewWatcher()
+	desiredWatch, desiredCrons, disableAll, disabledLibs, err := s.loadDesiredState(ctx)
 	if err != nil {
 		return err
 	}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	stopBase := context.AfterFunc(base, cancel)
 	w := s.newWatcher(runCtx)
-	crons := cronspec.New()
-	roots := map[string]string{}
-	for _, row := range rows {
-		lib := s.libraryOf(row)
-		folders, err := s.folders(ctx, lib.id)
-		if err != nil {
-			cancel()
-			stopBase()
-			_ = fsw.Close() // the start failed; the close error adds nothing
-			return err
-		}
-		if lib.disableWatcher {
-			slog.Info("watcher disabled", "library", lib.name)
-		} else {
-			wl := watchedLibrary{id: lib.id, name: lib.name}
-			for _, f := range folders {
-				root := filepath.Clean(db.Val(f.Path))
-				wl.folders = append(wl.folders, watchedFolder{id: f.ID, path: filepath.ToSlash(root)})
-				roots[root] = lib.id
-				if err := watchDirs(fsw, root, root); err != nil {
-					slog.Error("watching folder failed", "folder", root, "error", err)
-				}
-			}
-			w.libs[lib.id] = wl
-		}
-		if strings.TrimSpace(lib.cron) != "" {
-			id := lib.id
-			if _, err := crons.AddFunc(lib.cron, func() {
-				if runCtx.Err() != nil {
-					return
-				}
-				if !s.addTask() {
-					return
-				}
-				go func() {
-					defer s.wg.Done()
-					s.scheduled(runCtx, id)
-				}()
-			}); err != nil {
-				slog.Error("library scan schedule skipped", "library", lib.name, "cron", lib.cron, "error", err)
-			}
-		}
-	}
 
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		cancel()
 		stopBase()
-		_ = fsw.Close()
 		if ignoreClosed {
 			return nil
 		}
 		return errors.New("scan: scanner closed")
 	}
-	s.wg.Add(2)
+	s.wg.Add(1)
 	s.stop = func() {
 		cancel()
 		stopBase()
-		<-crons.Stop().Done()
 	}
 	s.watch = w
 	s.mu.Unlock()
 
-	crons.Start()
 	go func() {
 		defer s.wg.Done()
 		w.work()
 	}()
-	go func() {
-		defer s.wg.Done()
-		w.loop(fsw, roots)
-	}()
+
+	if disableAll {
+		slog.Info("watcher disabled")
+	} else {
+		for _, name := range disabledLibs {
+			slog.Info("watcher disabled", "library", name)
+		}
+	}
+	s.watchDis = disableAll
+
+	if err := s.applyWatchersLocked(w, desiredWatch, true); err != nil {
+		for id, lw := range s.libWatchers {
+			lw.stop()
+			delete(s.libWatchers, id)
+		}
+		s.mu.Lock()
+		stop := s.stop
+		s.stop = nil
+		s.watch = nil
+		s.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		return err
+	}
+	s.applyCronsLocked(desiredCrons)
 	return nil
+}
+
+func (s *Scanner) reconcileLocked(ctx context.Context) error {
+	desiredWatch, desiredCrons, disableAll, disabledLibs, err := s.loadDesiredState(ctx)
+	if err != nil {
+		return err
+	}
+	if s.isClosed() {
+		return nil
+	}
+	if disableAll && !s.watchDis {
+		slog.Info("watcher disabled")
+	} else if !disableAll {
+		for id, name := range disabledLibs {
+			if _, wasWatching := s.libWatchers[id]; wasWatching {
+				slog.Info("watcher disabled", "library", name)
+			}
+		}
+	}
+	s.watchDis = disableAll
+
+	s.mu.Lock()
+	w := s.watch
+	s.mu.Unlock()
+	if w != nil {
+		_ = s.applyWatchersLocked(w, desiredWatch, false)
+	}
+	s.applyCronsLocked(desiredCrons)
+	return nil
+}
+
+func (s *Scanner) applyWatchersLocked(w *watcher, desired map[string]desiredLib, isStart bool) error {
+	if s.libWatchers == nil {
+		s.libWatchers = map[string]*libWatcher{}
+	}
+	for id, lw := range s.libWatchers {
+		want, ok := desired[id]
+		if !ok || !slices.Equal(lw.wl.folders, want.wl.folders) {
+			lw.stop()
+			delete(s.libWatchers, id)
+		}
+	}
+
+	w.mu.Lock()
+	for id := range w.libs {
+		if _, ok := desired[id]; !ok {
+			delete(w.libs, id)
+		}
+	}
+	for id, want := range desired {
+		w.libs[id] = want.wl
+	}
+	w.mu.Unlock()
+
+	for id, want := range desired {
+		if lw, ok := s.libWatchers[id]; ok {
+			lw.wl = want.wl
+			continue
+		}
+		if s.isClosed() || w.ctx.Err() != nil {
+			return nil
+		}
+		fsw, err := fsnotify.NewWatcher()
+		if err != nil {
+			if isStart {
+				return err
+			}
+			slog.Error("creating watcher failed", "library", want.wl.name, "error", err)
+			continue
+		}
+		for _, root := range want.roots {
+			if err := watchDirs(fsw, root, root); err != nil {
+				slog.Error("watching folder failed", "folder", root, "error", err)
+			}
+		}
+		lwCtx, lwCancel := context.WithCancel(w.ctx)
+		lw := &libWatcher{wl: want.wl, roots: want.roots, cancel: lwCancel, done: make(chan struct{})}
+		s.libWatchers[id] = lw
+		go func(libID string, roots []string) {
+			defer close(lw.done)
+			w.loop(lwCtx, fsw, libID, roots)
+		}(id, want.roots)
+	}
+	return nil
+}
+
+func (s *Scanner) applyCronsLocked(desired map[string]desiredCron) {
+	desiredSpecs := make(map[string]string, len(desired))
+	for id, c := range desired {
+		desiredSpecs[id] = c.spec
+	}
+	if maps.Equal(s.cronSpecs, desiredSpecs) && (s.crons != nil || len(desiredSpecs) == 0) {
+		return
+	}
+	if s.crons != nil {
+		<-s.crons.Stop().Done()
+		s.crons = nil
+	}
+	s.cronSpecs = desiredSpecs
+	if len(desired) == 0 || s.isClosed() {
+		return
+	}
+	crons := cronspec.New()
+	base := s.baseCtx()
+	for id, c := range desired {
+		libID := id
+		if _, err := crons.AddFunc(c.spec, func() {
+			if base.Err() != nil {
+				return
+			}
+			if !s.addTask() {
+				return
+			}
+			go func() {
+				defer s.wg.Done()
+				s.scheduled(base, libID)
+			}()
+		}); err != nil {
+			slog.Error("library scan schedule skipped", "library", c.name, "cron", c.spec, "error", err)
+		}
+	}
+	if s.isClosed() {
+		return
+	}
+	crons.Start()
+	s.crons = crons
 }
 
 func (s *Scanner) scheduled(ctx context.Context, libraryID string) {
@@ -445,7 +662,8 @@ func (s *Scanner) scheduled(ctx context.Context, libraryID string) {
 	}
 }
 
-// Refresh reloads the folders and schedules without starting a scan.
+// Refresh reloads the folders and schedules without starting a scan, updating
+// only the watchers and cron schedules that changed.
 func (s *Scanner) Refresh(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -457,14 +675,12 @@ func (s *Scanner) Refresh(ctx context.Context) error {
 		s.mu.Unlock()
 		return nil
 	}
-	stop := s.stop
-	s.stop = nil
-	s.watch = nil
+	started := s.watch != nil
 	s.mu.Unlock()
-	if stop != nil {
-		stop()
+	if !started {
+		return s.startLocked(ctx, true)
 	}
-	return s.startLocked(ctx, true)
+	return s.reconcileLocked(ctx)
 }
 
 // watchDirs watches every directory under from that a scan would not ignore.
@@ -483,65 +699,62 @@ func watchDirs(fsw *fsnotify.Watcher, root, from string) error {
 	})
 }
 
-// loop feeds file system events to the watcher until its context ends.
-func (w *watcher) loop(fsw *fsnotify.Watcher, roots map[string]string) {
+// loop feeds file system events for one library to the watcher until ctx ends.
+func (w *watcher) loop(ctx context.Context, fsw *fsnotify.Watcher, libraryID string, roots []string) {
 	defer fsw.Close()
-	defer func() {
-		w.mu.Lock()
-		if w.timer != nil {
-			w.timer.Stop()
-		}
-		for _, t := range w.fsTimers {
-			t.Stop()
-		}
-		clear(w.fsTimers)
-		task := w.task
-		w.task = nil
-		w.pending = nil
-		w.being = map[string]bool{}
-		w.mu.Unlock()
-		if task != nil {
-			w.s.emit.TaskFinished(task.Described("Task canceled by user", "MessageTaskCanceledByUser").Finished())
-		}
-	}()
-	libraryOf := func(p string) (id, root string) {
-		for root, id := range roots {
+	rootOf := func(p string) string {
+		for _, root := range roots {
 			if p == root || strings.HasPrefix(p, root+string(os.PathSeparator)) {
-				return id, root
+				return root
 			}
 		}
-		return "", ""
+		return ""
 	}
 	for {
 		select {
-		case <-w.ctx.Done():
+		case <-ctx.Done():
 			return
 		case ev, ok := <-fsw.Events:
 			if !ok {
 				return
 			}
-			libraryID, root := libraryOf(ev.Name)
-			if libraryID == "" {
+			root := rootOf(ev.Name)
+			if root == "" {
 				continue
 			}
+			evPath := filepath.Clean(ev.Name)
 			switch {
 			case ev.Has(fsnotify.Create):
 				// Files inside a directory that appeared before its watch was
 				// registered produce no events of their own.
 				if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
 					_ = watchDirs(fsw, root, ev.Name) // best effort, like the initial watch
+					if w.s.isDirIgnored(evPath) {
+						continue
+					}
 					_ = filepath.WalkDir(ev.Name, func(p string, d os.DirEntry, err error) error {
-						if err == nil && !d.IsDir() {
+						if err != nil {
+							return nil
+						}
+						if d.IsDir() {
+							if w.s.isDirIgnored(filepath.Clean(p)) {
+								return filepath.SkipDir
+							}
+							return nil
+						}
+						if !w.s.isDirIgnored(filepath.Clean(p)) {
 							w.scheduleFS(libraryID, filepath.ToSlash(p), "added")
 						}
 						return nil
 					})
-				} else {
+				} else if !w.s.isDirIgnored(evPath) {
 					w.scheduleFS(libraryID, filepath.ToSlash(ev.Name), "added")
 				}
 			case ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename):
 				// Writes and chmods are ignored, as upstream does (Watcher.js:64-66).
-				w.scheduleFS(libraryID, filepath.ToSlash(ev.Name), "deleted")
+				if !w.s.isDirIgnored(evPath) {
+					w.scheduleFS(libraryID, filepath.ToSlash(ev.Name), "deleted")
+				}
 			}
 		case err, ok := <-fsw.Errors:
 			if !ok {

@@ -491,3 +491,65 @@ func TestCleanupExpiredSessions(t *testing.T) {
 		t.Fatalf("remaining = %d, want 1", remaining)
 	}
 }
+
+func TestDeactivateExpiredAPIKeys(t *testing.T) {
+	s, d, _ := newService(t, nil)
+	ctx := t.Context()
+
+	expiredActive, _, err := s.CreateAPIKey(ctx, "expired-active", listenerID, listenerID, time.Hour, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureActive, _, err := s.CreateAPIKey(ctx, "future-active", listenerID, listenerID, 24*time.Hour, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	neverExpires, _, err := s.CreateAPIKey(ctx, "never-expires", listenerID, listenerID, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredInactive, _, err := s.CreateAPIKey(ctx, "expired-inactive", listenerID, listenerID, time.Hour, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldTime := "2020-01-01 00:00:00.000 +00:00"
+	mustExec(t, d, `UPDATE apiKeys SET expiresAt = ?, updatedAt = ? WHERE id IN (?, ?)`, oldTime, oldTime, expiredActive.ID, expiredInactive.ID)
+
+	deactivated, err := s.DeactivateExpiredAPIKeys(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deactivated != 1 {
+		t.Fatalf("deactivated = %d, want 1", deactivated)
+	}
+
+	gotExpiredActive, err := s.APIKey(ctx, expiredActive.ID)
+	if err != nil || bool(gotExpiredActive.IsActive) || gotExpiredActive.UpdatedAt.IsZero() {
+		t.Fatalf("expiredActive = %+v, err=%v", gotExpiredActive, err)
+	}
+	if gotExpiredActive.UpdatedAt.Year() == 2020 {
+		t.Fatalf("expiredActive.UpdatedAt was not updated: %v", gotExpiredActive.UpdatedAt)
+	}
+
+	gotFuture, err := s.APIKey(ctx, futureActive.ID)
+	if err != nil || !bool(gotFuture.IsActive) {
+		t.Fatalf("futureActive = %+v, err=%v", gotFuture, err)
+	}
+
+	gotNever, err := s.APIKey(ctx, neverExpires.ID)
+	if err != nil || !bool(gotNever.IsActive) {
+		t.Fatalf("neverExpires = %+v, err=%v", gotNever, err)
+	}
+
+	gotExpiredInactive, err := s.APIKey(ctx, expiredInactive.ID)
+	if err != nil || bool(gotExpiredInactive.IsActive) || gotExpiredInactive.UpdatedAt.Year() != 2020 {
+		t.Fatalf("expiredInactive = %+v, err=%v", gotExpiredInactive, err)
+	}
+
+	// Second call finds nothing left to deactivate.
+	again, err := s.DeactivateExpiredAPIKeys(ctx)
+	if err != nil || again != 0 {
+		t.Fatalf("second call = (%d, %v), want (0, nil)", again, err)
+	}
+}

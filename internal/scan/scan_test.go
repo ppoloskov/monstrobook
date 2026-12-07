@@ -1032,3 +1032,197 @@ func TestCloseAndRefreshConcurrentRace(t *testing.T) {
 		t.Fatalf("watcher restarted after Close: stopNil=%v watchNil=%v", stopped, watch)
 	}
 }
+
+func TestIgnoreDirSuppressesFSNotifyAndRefcounts(t *testing.T) {
+	prevRename := watcherRenameTimeout
+	watcherRenameTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { watcherRenameTimeout = prevRename })
+
+	r := newRig(t)
+	ignored := filepath.Join(r.root, "IgnoredShow")
+	ignoredSub := filepath.Join(ignored, "Season1")
+	if err := os.MkdirAll(ignoredSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trailing separator exercises filepath.Clean; nested IgnoreDir increments refcount.
+	unignore1 := r.s.IgnoreDir(ignored + string(filepath.Separator))
+	unignore2 := r.s.IgnoreDir(ignored)
+
+	if err := os.WriteFile(filepath.Join(ignored, "ep1.mp3"), []byte("aaa"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ignoredSub, "ep2.mp3"), []byte("bbb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	for _, ev := range r.take() {
+		if ev.Name == "task_started" {
+			t.Fatalf("watcher emitted task_started while directory was ignored")
+		}
+	}
+
+	// Calling unignore1 twice must be idempotent (sync.Once) and leave refcount at 1.
+	unignore1()
+	unignore1()
+	if err := os.WriteFile(filepath.Join(ignored, "ep3.mp3"), []byte("ccc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	for _, ev := range r.take() {
+		if ev.Name == "task_started" {
+			t.Fatalf("watcher emitted task_started while second IgnoreDir ref was still held")
+		}
+	}
+
+	// Releasing the final ref allows subsequent events in the directory to be watched.
+	unignore2()
+	if err := os.WriteFile(filepath.Join(ignored, "ep4.mp3"), []byte("dddd"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for r.count(`SELECT COUNT(*) FROM libraryItems`) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("watcher did not pick up file after final unignore")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestRefreshKeepsPendingWatcherWorkOnUnrelatedChanges(t *testing.T) {
+	prevDelay := watcherPendingDelay
+	watcherPendingDelay = 500 * time.Millisecond
+	t.Cleanup(func() { watcherPendingDelay = prevDelay })
+
+	r := newRig(t)
+	root2 := t.TempDir()
+	for _, q := range []string{
+		`INSERT INTO libraries(id,name,mediaType,settings,createdAt,updatedAt) VALUES('lib-2','Books2','book','{}','2020-01-01 00:00:00.000 +00:00','2020-01-01 00:00:00.000 +00:00')`,
+		`INSERT INTO libraryFolders(id,path,libraryId,createdAt,updatedAt) VALUES('folder-2','` + root2 + `','lib-2','2020-01-01 00:00:00.000 +00:00','2020-01-01 00:00:00.000 +00:00')`,
+	} {
+		if _, err := r.d.Exec(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := r.s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	r.s.opMu.Lock()
+	w1Before := r.s.libWatchers["lib-1"]
+	w2Before := r.s.libWatchers["lib-2"]
+	r.s.opMu.Unlock()
+	if w1Before == nil || w2Before == nil {
+		t.Fatalf("expected both library watchers to start: w1=%v w2=%v", w1Before, w2Before)
+	}
+
+	p := r.write("Auth/PendingBook/a.mp3", "aaaa")
+	r.s.UpdateWatchedPath("lib-1", p, "add")
+	r.take() // drain initial task_started
+
+	// Unrelated server settings change + Refresh must not tear down watchers or drop pending work.
+	if _, err := r.s.settings.UpdateServer(context.Background(), func(s *settings.Server) error {
+		s.LogLevel = 1
+		s.DateFormat = "yyyy-MM-dd"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	r.s.opMu.Lock()
+	w1AfterUnrelated := r.s.libWatchers["lib-1"]
+	w2AfterUnrelated := r.s.libWatchers["lib-2"]
+	r.s.opMu.Unlock()
+	if w1AfterUnrelated != w1Before || w2AfterUnrelated != w2Before {
+		t.Fatalf("unrelated Refresh replaced library watchers: lib1=%v->%v lib2=%v->%v", w1Before, w1AfterUnrelated, w2Before, w2AfterUnrelated)
+	}
+
+	// Changing only lib-2's cron schedule rebuilds crons without restarting watchers or dropping pending updates.
+	if _, err := r.d.Exec(context.Background(), `UPDATE libraries SET settings = ? WHERE id = 'lib-2'`, `{"autoScanCronExpression":"0 * * * *"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.s.opMu.Lock()
+	w1AfterCron := r.s.libWatchers["lib-1"]
+	w2AfterCron := r.s.libWatchers["lib-2"]
+	cronSpec := r.s.cronSpecs["lib-2"]
+	r.s.opMu.Unlock()
+	if w1AfterCron != w1Before || w2AfterCron != w2Before {
+		t.Fatalf("cron-only Refresh replaced library watchers")
+	}
+	if cronSpec != "0 * * * *" {
+		t.Fatalf("cronSpec[lib-2] = %q, want %q", cronSpec, "0 * * * *")
+	}
+
+	// Disabling lib-2's watcher stops only lib-2 and leaves lib-1's watcher + pending batch intact.
+	if _, err := r.d.Exec(context.Background(), `UPDATE libraries SET settings = ? WHERE id = 'lib-2'`, `{"disableWatcher":true,"autoScanCronExpression":"0 * * * *"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.s.opMu.Lock()
+	w1AfterDisable2 := r.s.libWatchers["lib-1"]
+	w2AfterDisable2 := r.s.libWatchers["lib-2"]
+	r.s.opMu.Unlock()
+	if w1AfterDisable2 != w1Before || w2AfterDisable2 != nil {
+		t.Fatalf("expected only lib-2 watcher stopped: lib1=%v lib2=%v", w1AfterDisable2, w2AfterDisable2)
+	}
+
+	for _, ev := range r.take() {
+		if ev.Name == "task_finished" {
+			t.Fatalf("unexpected task_finished (pending watcher batch was canceled/dropped): %s", ev.Payload)
+		}
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for r.count(`SELECT COUNT(*) FROM libraryItems`) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("pending watcher batch never ran after Refresh")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Global ScannerDisableWatcher stops all remaining watchers and re-enables them when cleared.
+	if _, err := r.s.settings.UpdateServer(context.Background(), func(s *settings.Server) error {
+		s.ScannerDisableWatcher = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.s.opMu.Lock()
+	countDisabled := len(r.s.libWatchers)
+	r.s.opMu.Unlock()
+	if countDisabled != 0 {
+		t.Fatalf("watchers still active when ScannerDisableWatcher=true: %d", countDisabled)
+	}
+
+	if _, err := r.s.settings.UpdateServer(context.Background(), func(s *settings.Server) error {
+		s.ScannerDisableWatcher = false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.s.opMu.Lock()
+	w1Reenabled := r.s.libWatchers["lib-1"]
+	w2Reenabled := r.s.libWatchers["lib-2"]
+	r.s.opMu.Unlock()
+	if w1Reenabled == nil || w2Reenabled != nil {
+		t.Fatalf("expected lib-1 watcher restored and lib-2 still disabled: lib1=%v lib2=%v", w1Reenabled, w2Reenabled)
+	}
+}

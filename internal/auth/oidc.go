@@ -166,9 +166,18 @@ func jsonMessage(w http.ResponseWriter, r *http.Request, message string) error {
 	}{message})
 }
 
+// oidcFailure reports an OIDC callback error: mobile clients receive status
+// and plain-text message; browsers are redirected back to the login page.
+func (s *Service) oidcFailure(w http.ResponseWriter, r *http.Request, mobile bool, status int, message string) error {
+	if mobile {
+		return httpx.Error(status, message)
+	}
+	return s.loginFailure(w, r, message)
+}
+
 // loginFailure sends the browser back to the login page with an error.
-func loginFailure(w http.ResponseWriter, r *http.Request, message string) error {
-	http.Redirect(w, r, "/login?error="+url.PathEscape(message)+"&autoLaunch=0", http.StatusFound)
+func (s *Service) loginFailure(w http.ResponseWriter, r *http.Request, message string) error {
+	http.Redirect(w, r, s.cfg.RouterBasePath+"/login?error="+url.PathEscape(message)+"&autoLaunch=0", http.StatusFound)
 	return nil
 }
 
@@ -186,16 +195,16 @@ func (s *Service) oidcCallback(w http.ResponseWriter, r *http.Request) error {
 		if cookieValue(r, "auth_method") == "openid-mobile" || query.Get("code_verifier") != "" {
 			return httpx.BadRequest("No session")
 		}
-		return loginFailure(w, r, "No sign-in session")
+		return s.loginFailure(w, r, "No sign-in session")
 	}
 	if providerError := query.Get("error"); providerError != "" {
 		slog.Error("openid callback: provider returned an error", "error", providerError, "description", query.Get("error_description"))
-		return loginFailure(w, r, "Unauthorized")
+		return s.oidcFailure(w, r, flow.mobile, http.StatusUnauthorized, "Unauthorized")
 	}
 	server, err := s.oidcSettings()
 	if err != nil {
 		slog.Error("openid callback", "error", err)
-		return loginFailure(w, r, "Error in callback")
+		return s.oidcFailure(w, r, flow.mobile, http.StatusInternalServerError, "Error in callback")
 	}
 	verifier := flow.verifier
 	if supplied := query.Get("code_verifier"); supplied != "" {
@@ -208,12 +217,12 @@ func (s *Service) oidcCallback(w http.ResponseWriter, r *http.Request) error {
 	}
 	if err != nil {
 		slog.Error("openid callback", "error", err)
-		return loginFailure(w, r, "Unauthorized")
+		return s.oidcFailure(w, r, flow.mobile, http.StatusUnauthorized, "Unauthorized")
 	}
 	access, refresh, err := s.createSession(r.Context(), user, r)
 	if err != nil {
 		slog.Error("openid login", "error", err)
-		return loginFailure(w, r, "Error in callback")
+		return s.oidcFailure(w, r, flow.mobile, http.StatusInternalServerError, "Error in callback")
 	}
 	slog.Info("user logged in with OpenID", "username", db.Val(user.Username), "ip", httpx.ClientIP(r))
 	http.SetCookie(w, &http.Cookie{Name: "openid_id_token", Value: url.QueryEscape(idToken), Path: "/", MaxAge: int(tenYears.Seconds()),
@@ -223,14 +232,14 @@ func (s *Service) oidcCallback(w http.ResponseWriter, r *http.Request) error {
 		payload, err := s.payloadFor(r.Context(), user)
 		if err != nil {
 			slog.Error("openid login", "error", err)
-			return loginFailure(w, r, "Error in callback")
+			return s.oidcFailure(w, r, true, http.StatusInternalServerError, "Error in callback")
 		}
 		return httpx.JSON(w, r, signedIn(payload, access, &refresh))
 	}
 	s.setRefreshCookie(w, r, refresh)
 	callback := cookieValue(r, "auth_cb")
 	if callback == "" {
-		return loginFailure(w, r, "No callback or already expired")
+		return s.loginFailure(w, r, "No callback or already expired")
 	}
 	http.Redirect(w, r, callback+"?setToken="+url.QueryEscape(db.Val(user.Token))+"&accessToken="+url.QueryEscape(access), http.StatusFound)
 	return nil

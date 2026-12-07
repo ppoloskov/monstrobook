@@ -231,6 +231,161 @@ func TestOIDCMobileFlow(t *testing.T) {
 	}
 }
 
+func startMobileFlow(t *testing.T, mux http.Handler, p *idp) (state, verifier string) {
+	t.Helper()
+	verifier = "mobile-verifier-0123456789-0123456789-0123456789"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	w := send(mux, "GET", "/auth/openid?response_type=code&redirect_uri=audiobookshelf%3A%2F%2Foauth&state=mob-state&code_challenge="+challenge+"&code_challenge_method=S256", "", nil)
+	if w.Code != http.StatusFound {
+		t.Fatalf("mobile start = %d %s", w.Code, w.Body)
+	}
+	location, _ := url.Parse(w.Header().Get("Location"))
+	query := location.Query()
+	p.nonce, p.challenge = query.Get("nonce"), challenge
+	p.userinfo = `{"sub":"sub-1","preferred_username":"app-user","email":"a@example.org","email_verified":true}`
+	return query.Get("state"), verifier
+}
+
+func TestOIDCMobileCallbackErrorsReturnHTTPStatus(t *testing.T) {
+	cases := []struct {
+		name     string
+		setup    func(t *testing.T, s *Service, d *db.DB, p *idp)
+		query    func(state, verifier string) string
+		wantCode int
+		wantBody string
+	}{
+		{
+			name: "provider error param",
+			query: func(state, _ string) string {
+				return "?error=access_denied&error_description=nope&state=" + url.QueryEscape(state)
+			},
+			wantCode: http.StatusUnauthorized,
+			wantBody: "Unauthorized",
+		},
+		{
+			name: "invalid oidc settings",
+			setup: func(t *testing.T, s *Service, d *db.DB, _ *idp) {
+				mustExec(t, d, `UPDATE settings SET value = json_set(value, '$.authOpenIDTokenURL', 'not-a-url') WHERE key = 'server-settings'`)
+				if err := s.settings.Reload(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			query: func(state, verifier string) string {
+				return "?code=good-code&state=" + url.QueryEscape(state) + "&code_verifier=" + url.QueryEscape(verifier)
+			},
+			wantCode: http.StatusInternalServerError,
+			wantBody: "Error in callback",
+		},
+		{
+			name: "token exchange failure",
+			query: func(state, verifier string) string {
+				return "?code=bad-code&state=" + url.QueryEscape(state) + "&code_verifier=" + url.QueryEscape(verifier)
+			},
+			wantCode: http.StatusUnauthorized,
+			wantBody: "Unauthorized",
+		},
+		{
+			name: "user resolution failure",
+			setup: func(t *testing.T, s *Service, d *db.DB, _ *idp) {
+				mustExec(t, d, `UPDATE settings SET value = json_set(value, '$.authOpenIDAutoRegister', json('false')) WHERE key = 'server-settings'`)
+				if err := s.settings.Reload(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			query: func(state, verifier string) string {
+				return "?code=good-code&state=" + url.QueryEscape(state) + "&code_verifier=" + url.QueryEscape(verifier)
+			},
+			wantCode: http.StatusUnauthorized,
+			wantBody: "Unauthorized",
+		},
+		{
+			name: "session creation failure",
+			setup: func(t *testing.T, _ *Service, d *db.DB, _ *idp) {
+				mustExec(t, d, `CREATE TRIGGER fail_session_insert BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'session insert failed'); END`)
+			},
+			query: func(state, verifier string) string {
+				return "?code=good-code&state=" + url.QueryEscape(state) + "&code_verifier=" + url.QueryEscape(verifier)
+			},
+			wantCode: http.StatusInternalServerError,
+			wantBody: "Error in callback",
+		},
+		{
+			name: "payload load failure",
+			setup: func(t *testing.T, _ *Service, d *db.DB, _ *idp) {
+				mustExec(t, d, `DROP TABLE mediaProgresses`)
+			},
+			query: func(state, verifier string) string {
+				return "?code=good-code&state=" + url.QueryEscape(state) + "&code_verifier=" + url.QueryEscape(verifier)
+			},
+			wantCode: http.StatusInternalServerError,
+			wantBody: "Error in callback",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, d, p, mux, _ := openIDService(t, `,"authOpenIDMobileRedirectURIs":["audiobookshelf://oauth"],"authOpenIDAutoRegister":true`)
+			state, verifier := startMobileFlow(t, mux, p)
+			if tc.setup != nil {
+				tc.setup(t, s, d, p)
+			}
+			w := send(mux, "GET", "/auth/openid/callback"+tc.query(state, verifier), "", nil)
+			if w.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d (location=%q body=%q)", w.Code, tc.wantCode, w.Header().Get("Location"), w.Body.String())
+			}
+			if w.Body.String() != tc.wantBody {
+				t.Fatalf("body = %q, want %q", w.Body.String(), tc.wantBody)
+			}
+			if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+				t.Fatalf("content-type = %q, want text/plain", ct)
+			}
+		})
+	}
+}
+
+func TestOIDCLoginFailureIncludesRouterBasePath(t *testing.T) {
+	s, d, p, mux, _ := openIDService(t, "")
+	s.cfg.RouterBasePath = "/audiobookshelf"
+
+	t.Run("missing session", func(t *testing.T) {
+		w := send(mux, "GET", "/auth/openid/callback?state=missing", "", nil)
+		want := "/audiobookshelf/login?error=No%20sign-in%20session&autoLaunch=0"
+		if w.Code != http.StatusFound || w.Header().Get("Location") != want {
+			t.Fatalf("got %d %q, want 302 %q", w.Code, w.Header().Get("Location"), want)
+		}
+	})
+
+	t.Run("provider error", func(t *testing.T) {
+		cb := url.QueryEscape("/audiobookshelf/login")
+		start := send(mux, "GET", "/auth/openid?callback="+cb, "", nil)
+		loc, _ := url.Parse(start.Header().Get("Location"))
+		state := loc.Query().Get("state")
+
+		w := send(mux, "GET", "/auth/openid/callback?error=access_denied&state="+url.QueryEscape(state), "", nil)
+		want := "/audiobookshelf/login?error=Unauthorized&autoLaunch=0"
+		if w.Code != http.StatusFound || w.Header().Get("Location") != want {
+			t.Fatalf("got %d %q, want 302 %q", w.Code, w.Header().Get("Location"), want)
+		}
+	})
+
+	t.Run("missing auth_cb cookie", func(t *testing.T) {
+		mustExec(t, d, `UPDATE users SET extraData = '{"authOpenIDSub":"sub-1"}' WHERE id = ?`, listenerID)
+		cb := url.QueryEscape("/audiobookshelf/login")
+		start := send(mux, "GET", "/auth/openid?callback="+cb, "", nil)
+		loc, _ := url.Parse(start.Header().Get("Location"))
+		q := loc.Query()
+		p.nonce, p.challenge = q.Get("nonce"), q.Get("code_challenge")
+		p.userinfo = `{"sub":"sub-1"}`
+
+		w := callbackWith(t, mux, q.Get("state"), nil) // omit auth_cb cookie
+		want := "/audiobookshelf/login?error=No%20callback%20or%20already%20expired&autoLaunch=0"
+		if w.Code != http.StatusFound || w.Header().Get("Location") != want {
+			t.Fatalf("got %d %q, want 302 %q", w.Code, w.Header().Get("Location"), want)
+		}
+	})
+}
+
 func TestOIDCUserMatching(t *testing.T) {
 	t.Run("link by username", func(t *testing.T) {
 		s, d, _, _, _ := openIDService(t, `,"authOpenIDMatchExistingBy":"username"`)

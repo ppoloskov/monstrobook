@@ -63,3 +63,16 @@ func (s *Service) DeleteAPIKey(ctx context.Context, id string) (bool, error) {
 	n, _ := result.RowsAffected() // sqlite always reports it
 	return n > 0, nil
 }
+
+// DeactivateExpiredAPIKeys marks active API keys whose expiresAt has passed as
+// inactive, matching upstream Database.deactivateExpiredApiKeys
+// (Database.js:819, ApiKey.js:141).
+func (s *Service) DeactivateExpiredAPIKeys(ctx context.Context) (int64, error) {
+	now := db.Now()
+	result, err := s.db.Exec(ctx, `UPDATE apiKeys SET isActive = 0, updatedAt = ? WHERE isActive = 1 AND expiresAt IS NOT NULL AND expiresAt <= ?`, now, now)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := result.RowsAffected() // sqlite always reports it
+	return n, nil
+}

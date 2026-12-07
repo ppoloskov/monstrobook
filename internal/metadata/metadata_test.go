@@ -664,20 +664,20 @@ func TestConcurrentDetailFetches(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				p := r.URL.Path
-				switch {
-				case p == "/audible/1.0/catalog/products":
+				switch p {
+				case "/audible/1.0/catalog/products":
 					var products []string
 					for i := range total {
 						products = append(products, fmt.Sprintf(`{"asin":"B00000000%d"}`, i))
 					}
 					_, _ = fmt.Fprintf(w, `{"products":[%s]}`, strings.Join(products, ","))
-				case p == "/openlibrary/search.json":
+				case "/openlibrary/search.json":
 					var docs []string
 					for i := range total {
 						docs = append(docs, fmt.Sprintf(`{"title":"Book %d","key":"/works/OL%dW"}`, i, i))
 					}
 					_, _ = fmt.Fprintf(w, `{"docs":[%s]}`, strings.Join(docs, ","))
-				case p == "/fantlab/search-works":
+				case "/fantlab/search-works":
 					var matches []string
 					for i := range total {
 						matches = append(matches, fmt.Sprintf(`{"work_id":%d,"work_type_id":1}`, i+1))
