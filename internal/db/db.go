@@ -22,24 +22,33 @@ import (
 var Schema string
 
 // DB is the data-access handle: typed row scanning, slice expansion for IN
-// lists and context-carried transactions over one SQLite connection pool.
+// lists, context-carried transactions, and an optional read-only WAL pool.
 //
-// The pool has ONE connection. A query made on the pool while a transaction is
-// open waits for the transaction's connection and therefore deadlocks. Tx puts
-// the transaction in the context it gives its callback, and every method here
-// uses the transaction it finds in its ctx, so the deadlock cannot be written
-// as long as callers pass the ctx they were given.
+// The write pool (x) has ONE connection. A query or write made on x while a
+// transaction is open waits for the transaction's connection and therefore
+// deadlocks. Tx puts the transaction in the context it gives its callback, and
+// every method here uses the transaction it finds in its ctx, so the deadlock
+// cannot be written as long as callers pass the ctx they were given. When Tune
+// enables WAL mode, Get and Select outside a transaction route to the separate
+// read-only pool (read).
 type DB struct {
-	x    *sqlx.DB
-	cols sync.Map // reflect.Type -> []column, the memoized writable columns of a row struct
+	x          *sqlx.DB
+	read       *sqlx.DB
+	path       string
+	walEnabled bool
+	cols       sync.Map // reflect.Type -> []column, the memoized writable columns of a row struct
+}
+
+func dbMapper() *reflectx.Mapper {
+	// Columns are camelCase db tags used exactly; an untagged field keeps its name.
+	return reflectx.NewMapperFunc("db", func(name string) string { return name })
 }
 
 // newDB wraps an open handle that follows the Connect settings (one
 // connection, foreign keys on).
 func newDB(sqlDB *sql.DB) *DB {
 	x := sqlx.NewDb(sqlDB, "sqlite")
-	// Columns are camelCase db tags used exactly; an untagged field keeps its name.
-	x.Mapper = reflectx.NewMapperFunc("db", func(name string) string { return name })
+	x.Mapper = dbMapper()
 	return &DB{x: x}
 }
 
@@ -63,6 +72,64 @@ func (d *DB) conn(ctx context.Context) querier {
 	return d.x
 }
 
+func (d *DB) readConn(ctx context.Context) querier {
+	if tx := d.tx(ctx); tx != nil {
+		return tx
+	}
+	if d.read != nil {
+		return d.read
+	}
+	return d.x
+}
+
+// queryConn routes pure read queries (SELECT/WITH/VALUES/EXPLAIN) to readConn
+// and falls back to the write connection for PRAGMA or DML ... RETURNING
+// statements executed via Get/Select so mode=ro never rejects them.
+func (d *DB) queryConn(ctx context.Context, query string) querier {
+	if isReadOnlyQuery(query) {
+		return d.readConn(ctx)
+	}
+	return d.conn(ctx)
+}
+
+func isReadOnlyQuery(query string) bool {
+	switch firstSQLKeyword(query) {
+	case "SELECT", "WITH", "VALUES", "EXPLAIN":
+		return true
+	default:
+		return false
+	}
+}
+
+func firstSQLKeyword(query string) string {
+	i := 0
+	for i < len(query) {
+		switch {
+		case query[i] == ' ' || query[i] == '\t' || query[i] == '\n' || query[i] == '\r' || query[i] == '\f':
+			i++
+		case strings.HasPrefix(query[i:], "--"):
+			nl := strings.IndexByte(query[i:], '\n')
+			if nl < 0 {
+				return ""
+			}
+			i += nl + 1
+		case strings.HasPrefix(query[i:], "/*"):
+			end := strings.Index(query[i+2:], "*/")
+			if end < 0 {
+				return ""
+			}
+			i += 2 + end + 2
+		default:
+			start := i
+			for i < len(query) && ((query[i] >= 'a' && query[i] <= 'z') || (query[i] >= 'A' && query[i] <= 'Z')) {
+				i++
+			}
+			return strings.ToUpper(query[start:i])
+		}
+	}
+	return ""
+}
+
 // Get scans the first row of the query into dest, a pointer to a struct or to a
 // scalar. It returns sql.ErrNoRows, unwrapped, when there is no row. A struct
 // that lacks a selected column fails the scan.
@@ -71,7 +138,7 @@ func (d *DB) Get(ctx context.Context, dest any, query string, args ...any) error
 	if err != nil {
 		return err
 	}
-	return sqlx.GetContext(ctx, d.conn(ctx), dest, query, args...)
+	return sqlx.GetContext(ctx, d.queryConn(ctx, query), dest, query, args...)
 }
 
 // Select scans every row of the query into dest, a pointer to a slice. Slice
@@ -81,7 +148,7 @@ func (d *DB) Select(ctx context.Context, dest any, query string, args ...any) er
 	if err != nil {
 		return err
 	}
-	return sqlx.SelectContext(ctx, d.conn(ctx), dest, query, args...)
+	return sqlx.SelectContext(ctx, d.queryConn(ctx, query), dest, query, args...)
 }
 
 // Exec runs a statement. A slice argument (other than []byte) expands to a

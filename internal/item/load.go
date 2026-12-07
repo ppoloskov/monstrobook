@@ -1,8 +1,10 @@
 package item
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -23,7 +25,24 @@ type Options struct {
 	// EpisodeIDs, when set together with Episodes, limits the episodes loaded
 	// to these ids (a shelf needs only the episodes it shows).
 	EpisodeIDs []string
+	// Minified skips unmarshaling libraryFiles, chapters, and the full
+	// audioFiles objects, deriving their counts and audio size in Go from raw
+	// JSON columns instead.
+	Minified bool
 }
+
+const (
+	minifiedItemColumns = `id, ino, path, relPath, mediaId, mediaType, isFile, isMissing, isInvalid, ` +
+		`mtime, ctime, birthtime, size, lastScan, lastScanVersion, extraData, ` +
+		`title, titleIgnorePrefix, authorNamesFirstLast, authorNamesLastFirst, ` +
+		`createdAt, updatedAt, libraryId, libraryFolderId, ` +
+		`libraryFiles AS rawLibraryFiles`
+
+	minifiedBookColumns = `id, title, titleIgnorePrefix, subtitle, publishedYear, publishedDate, publisher, ` +
+		`description, isbn, asin, language, explicit, abridged, coverPath, duration, ` +
+		`narrators, ebookFile, tags, genres, createdAt, updatedAt, ` +
+		`chapters AS rawChapters, audioFiles AS rawAudioFiles`
+)
 
 // Load reads items with their media in a fixed number of queries (items, books,
 // authors, series, podcasts and, with opt.Episodes, episodes; each IN list
@@ -31,15 +50,15 @@ type Options struct {
 // and items whose media row is missing are omitted.
 func Load(ctx context.Context, d *db.DB, ids []string, opt Options) ([]Item, error) {
 	unique := slices.Compact(slices.Sorted(slices.Values(ids)))
-	rows, err := selectIn[db.LibraryItem](ctx, d, `SELECT * FROM libraryItems WHERE id IN (?)`, "", unique)
+	rows, err := loadItemRows(ctx, d, unique, opt.Minified)
 	if err != nil {
 		return nil, fmt.Errorf("load library items: %w", err)
 	}
 	byID := make(map[string]*Item, len(rows))
 	var bookIDs, podcastIDs []string
-	for _, row := range rows {
-		normalizeItem(&row)
-		byID[row.ID] = &Item{LibraryItem: row}
+	for i := range rows {
+		row := &rows[i]
+		byID[row.ID] = row
 		switch db.Val(row.MediaType) {
 		case "book":
 			bookIDs = append(bookIDs, db.Val(row.MediaID))
@@ -47,7 +66,7 @@ func Load(ctx context.Context, d *db.DB, ids []string, opt Options) ([]Item, err
 			podcastIDs = append(podcastIDs, db.Val(row.MediaID))
 		}
 	}
-	books, err := loadBooks(ctx, d, bookIDs)
+	books, err := loadBooks(ctx, d, bookIDs, opt.Minified)
 	if err != nil {
 		return nil, err
 	}
@@ -145,15 +164,228 @@ func normalizeItem(row *db.LibraryItem) {
 	}
 }
 
-func loadBooks(ctx context.Context, d *db.DB, ids []string) (map[string]*Book, error) {
+func loadItemRows(ctx context.Context, d *db.DB, ids []string, minified bool) ([]Item, error) {
+	if !minified {
+		rows, err := selectIn[db.LibraryItem](ctx, d, `SELECT * FROM libraryItems WHERE id IN (?)`, "", ids)
+		if err != nil {
+			return nil, err
+		}
+		items := make([]Item, len(rows))
+		for i := range rows {
+			normalizeItem(&rows[i])
+			items[i] = Item{LibraryItem: rows[i]}
+		}
+		return items, nil
+	}
+	type minifiedItemRow struct {
+		db.LibraryItem
+		RawLibraryFiles []byte `db:"rawLibraryFiles"`
+	}
+	rows, err := selectIn[minifiedItemRow](ctx, d, `SELECT `+minifiedItemColumns+` FROM libraryItems WHERE id IN (?)`, "", ids)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]Item, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		normalizeItem(&row.LibraryItem)
+		items[i] = Item{
+			LibraryItem: row.LibraryItem,
+			numFiles:    countJSONArray(row.RawLibraryFiles),
+			hasNumFiles: true,
+		}
+	}
+	return items, nil
+}
+
+func loadBookRows(ctx context.Context, d *db.DB, ids []string, minified bool) (map[string]*Book, error) {
 	books := make(map[string]*Book, len(ids))
-	rows, err := selectIn[db.Book](ctx, d, `SELECT * FROM books WHERE id IN (?)`, "", ids)
+	if !minified {
+		rows, err := selectIn[db.Book](ctx, d, `SELECT * FROM books WHERE id IN (?)`, "", ids)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			normalizeBook(&row)
+			books[row.ID] = &Book{Book: row, Authors: []Author{}, Series: []SeriesRef{}}
+		}
+		return books, nil
+	}
+	type minifiedBookRow struct {
+		db.Book
+		RawChapters   []byte `db:"rawChapters"`
+		RawAudioFiles []byte `db:"rawAudioFiles"`
+	}
+	rows, err := selectIn[minifiedBookRow](ctx, d, `SELECT `+minifiedBookColumns+` FROM books WHERE id IN (?)`, "", ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		row := &rows[i]
+		normalizeBook(&row.Book)
+		c := bookAudioCounts(row.RawAudioFiles)
+		c.NumChapters = countJSONArray(row.RawChapters)
+		books[row.ID] = &Book{Book: row.Book, Authors: []Author{}, Series: []SeriesRef{}, minifiedCounts: &c}
+	}
+	return books, nil
+}
+
+type minifiedAudioFile struct {
+	Exclude  bool `json:"exclude"`
+	Metadata struct {
+		Size int64 `json:"size"`
+	} `json:"metadata"`
+}
+
+func bookAudioCounts(raw []byte) bookCounts {
+	raw = trimJSONSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("[]")) {
+		return bookCounts{}
+	}
+	var files []minifiedAudioFile
+	if err := json.Unmarshal(raw, &files); err != nil {
+		return bookCounts{} // malformed audioFiles read as empty, matching db.JSON.Scan
+	}
+	var counts bookCounts
+	counts.NumAudioFiles = len(files)
+	for _, f := range files {
+		counts.AudioSize += f.Metadata.Size
+		if !f.Exclude {
+			counts.NumTracks++
+		}
+	}
+	return counts
+}
+
+func trimJSONSpace(b []byte) []byte {
+	start := 0
+	for start < len(b) && isJSONSpace(b[start]) {
+		start++
+	}
+	end := len(b)
+	for end > start && isJSONSpace(b[end-1]) {
+		end--
+	}
+	return b[start:end]
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// countJSONArray counts the top-level elements of a JSON array without
+// allocating. It returns 0 for nil, empty, non-array, empty array, or
+// malformed JSON.
+func countJSONArray(raw []byte) int {
+	raw = trimJSONSpace(raw)
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return 0
+	}
+	var (
+		count     int
+		depth     = 1
+		inString  bool
+		hasElem   bool
+		inScalar  bool
+		needValue bool
+		closers   uint64 // bitmask for depth 2..65: 1 expects '}', 0 expects ']'
+	)
+	for i := 1; i < len(raw); i++ {
+		c := raw[i]
+		if inString {
+			switch c {
+			case '\\':
+				i++ // skip escaped byte; if at end of slice, loop exits with inString == true
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		if isJSONSpace(c) {
+			inScalar = false
+			continue
+		}
+		if depth == 1 {
+			switch c {
+			case ']':
+				if needValue || i != len(raw)-1 {
+					return 0
+				}
+				return count
+			case ',':
+				if !hasElem {
+					return 0
+				}
+				hasElem = false
+				inScalar = false
+				needValue = true
+			case '{', '[':
+				if hasElem {
+					return 0
+				}
+				hasElem = true
+				inScalar = false
+				needValue = false
+				count++
+				if depth <= 64 {
+					closers <<= 1
+					if c == '{' {
+						closers |= 1
+					}
+				}
+				depth++
+			case '}':
+				return 0
+			case '"':
+				if hasElem {
+					return 0
+				}
+				hasElem = true
+				inScalar = false
+				needValue = false
+				count++
+				inString = true
+			default:
+				if !hasElem {
+					hasElem = true
+					inScalar = true
+					needValue = false
+					count++
+				} else if !inScalar {
+					return 0
+				}
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			if depth <= 64 {
+				closers <<= 1
+				if c == '{' {
+					closers |= 1
+				}
+			}
+			depth++
+		case '}', ']':
+			if depth <= 65 {
+				wantBrace := (closers & 1) == 1
+				if (c == '}') != wantBrace {
+					return 0
+				}
+				closers >>= 1
+			}
+			depth--
+		}
+	}
+	return 0
+}
+
+func loadBooks(ctx context.Context, d *db.DB, ids []string, minified bool) (map[string]*Book, error) {
+	books, err := loadBookRows(ctx, d, ids, minified)
 	if err != nil {
 		return nil, fmt.Errorf("load books: %w", err)
-	}
-	for _, row := range rows {
-		normalizeBook(&row)
-		books[row.ID] = &Book{Book: row, Authors: []Author{}, Series: []SeriesRef{}}
 	}
 	authors, err := selectIn[struct {
 		BookID string  `db:"bookId"`

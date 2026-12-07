@@ -1,8 +1,10 @@
 package author
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -517,6 +519,200 @@ func TestList(t *testing.T) {
 	if got := counts(r.reader()); len(got) != 3 || got["Ada Example"] != 2 {
 		t.Fatalf("user list %v", got)
 	}
+	// Non-admin with full content access (empty MediaClause) still excludes 0-book authors.
+	openReader := r.user(`username='trial-listener'`, func(p *db.Permissions) {
+		p.AccessExplicitContent = true
+		p.AccessAllTags = true
+	})
+	if got := counts(openReader); len(got) != 3 || got["Ada Example"] != 2 {
+		t.Fatalf("open non-admin list %v", got)
+	}
+	// Non-admin with explicit content disabled excludes authors whose books are all explicit.
+	if _, err := r.d.Exec(context.Background(), `UPDATE books SET explicit=1 WHERE id IN (SELECT bookId FROM bookAuthors WHERE authorId=?)`, zed); err != nil {
+		t.Fatal(err)
+	}
+	noExplicit := r.user(`username='trial-listener'`, func(p *db.Permissions) {
+		p.AccessExplicitContent = false
+		p.AccessAllTags = true
+	})
+	if got := counts(noExplicit); len(got) != 2 || got["Zed Disposable"] != 0 {
+		t.Fatalf("no-explicit non-admin list %v", got)
+	}
+	// Admin with AccessExplicitContent disabled still sees 0-book authors (with accessible count 0).
+	restrictedAdmin := r.user(`type='root'`, func(p *db.Permissions) {
+		p.AccessExplicitContent = false
+	})
+	if got := counts(restrictedAdmin); len(got) != 4 || got["Zed Disposable"] != 0 || got["No Books"] != 0 {
+		t.Fatalf("restricted admin list %v", got)
+	}
+}
+
+func TestListPaged(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	library := *r.author(ada).LibraryID
+
+	// Add authors with case differences, identical names/lastFirst/timestamps/numBooks, and NULLs to verify
+	// COLLATE NOCASE, stable rowid tie-breaking (ASC even when desc=true), and admin vs non-admin filtering.
+	inserts := []string{
+		`INSERT INTO authors(id,name,lastFirst,libraryId,createdAt,updatedAt) VALUES('tie-1','beta','Beta, A','` + library + `','2024-02-01 00:00:00.000 +00:00','2024-03-01 00:00:00.000 +00:00')`,
+		`INSERT INTO authors(id,name,lastFirst,libraryId,createdAt,updatedAt) VALUES('tie-2','BETA','Beta, B','` + library + `','2024-02-01 00:00:00.000 +00:00','2024-03-01 00:00:00.000 +00:00')`,
+		`INSERT INTO authors(id,name,lastFirst,libraryId,createdAt,updatedAt) VALUES('null-name',NULL,NULL,'` + library + `','2024-01-01 00:00:00.000 +00:00','2024-01-01 00:00:00.000 +00:00')`,
+	}
+	for _, q := range inserts {
+		if _, err := r.d.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Give tie-1 and tie-2 one book each via existing books, leaving null-name with 0 books.
+	var bookID string
+	if err := r.d.Get(ctx, &bookID, `SELECT id FROM books LIMIT 1`); err != nil {
+		t.Fatal(err)
+	}
+	for _, aid := range []string{"tie-1", "tie-2"} {
+		if _, err := r.d.Exec(ctx, `INSERT INTO bookAuthors(id,createdAt,bookId,authorId) VALUES(?,'2024-02-01 00:00:00.000 +00:00',?,?)`, "ba-"+aid, bookID, aid); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sortInGo := func(base []Listed, sortBy string, desc bool) []Listed {
+		out := slices.Clone(base)
+		slices.SortStableFunc(out, func(a, b Listed) int {
+			var order int
+			switch sortBy {
+			case "name":
+				order = cmp.Compare(strings.ToLower(db.Val(a.Name)), strings.ToLower(db.Val(b.Name)))
+			case "lastFirst":
+				order = cmp.Compare(strings.ToLower(db.Val(a.LastFirst)), strings.ToLower(db.Val(b.LastFirst)))
+			case "addedAt":
+				order = cmp.Compare(a.AddedAt, b.AddedAt)
+			case "updatedAt":
+				order = cmp.Compare(a.UpdatedAt, b.UpdatedAt)
+			case "numBooks":
+				order = cmp.Compare(db.Val(a.NumBooks), db.Val(b.NumBooks))
+			}
+			if desc {
+				return -order
+			}
+			return order
+		})
+		return out
+	}
+
+	principals := []struct {
+		name string
+		p    *auth.Principal
+	}{
+		{"admin", r.root()},
+		{"restricted-admin", r.user(`type='root'`, func(p *db.Permissions) {
+			p.AccessExplicitContent = false
+		})},
+		{"open-user", r.user(`username='trial-listener'`, func(p *db.Permissions) {
+			p.AccessExplicitContent = true
+			p.AccessAllTags = true
+		})},
+		{"restricted-user", r.user(`username='trial-listener'`, func(p *db.Permissions) {
+			p.AccessExplicitContent = false
+			p.AccessAllTags = true
+		})},
+	}
+
+	// Mark zed's book explicit so restricted-user exercises MediaClause filtering.
+	if _, err := r.d.Exec(ctx, `UPDATE books SET explicit=1 WHERE id IN (SELECT bookId FROM bookAuthors WHERE authorId=?)`, zed); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, pr := range principals {
+		all, err := List(ctx, r.d, pr.p, library)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sortBy := range []string{"", "unknown", "name", "lastFirst", "addedAt", "updatedAt", "numBooks"} {
+			for _, desc := range []bool{false, true} {
+				want := sortInGo(all, sortBy, desc)
+				// Fetch in pages of 2 and reconstruct full sequence.
+				var got []Listed
+				for offset := 0; offset <= len(want)+2; offset += 2 {
+					page, total, err := ListPaged(ctx, r.d, pr.p, library, sortBy, desc, 2, offset)
+					if err != nil {
+						t.Fatalf("%s sort=%q desc=%v offset=%d: %v", pr.name, sortBy, desc, offset, err)
+					}
+					if total != len(want) {
+						t.Fatalf("%s sort=%q desc=%v: total=%d, want %d", pr.name, sortBy, desc, total, len(want))
+					}
+					if page == nil {
+						t.Fatalf("%s sort=%q desc=%v offset=%d: nil page slice", pr.name, sortBy, desc, offset)
+					}
+					got = append(got, page...)
+				}
+				if len(got) != len(want) {
+					t.Fatalf("%s sort=%q desc=%v: len=%d, want %d", pr.name, sortBy, desc, len(got), len(want))
+				}
+				for i := range want {
+					if got[i].ID != want[i].ID || db.Val(got[i].NumBooks) != db.Val(want[i].NumBooks) {
+						t.Fatalf("%s sort=%q desc=%v idx=%d: got (%s,%d), want (%s,%d)",
+							pr.name, sortBy, desc, i, got[i].ID, db.Val(got[i].NumBooks), want[i].ID, db.Val(want[i].NumBooks))
+					}
+				}
+			}
+		}
+	}
+
+	// Boundary conditions: limit <= 0, offset < 0, empty library.
+	for _, lim := range []int{0, -1} {
+		page, total, err := ListPaged(ctx, r.d, r.root(), library, "name", false, lim, 0)
+		if err != nil || total != 6 || page == nil || len(page) != 0 {
+			t.Fatalf("limit=%d: page=%v total=%d err=%v", lim, page, total, err)
+		}
+	}
+	page, total, err := ListPaged(ctx, r.d, r.root(), library, "name", false, 2, -5)
+	if err != nil || total != 6 || len(page) != 2 {
+		t.Fatalf("negative offset: len=%d total=%d err=%v", len(page), total, err)
+	}
+	emptyPage, emptyTotal, err := ListPaged(ctx, r.d, r.root(), "missing-library", "numBooks", true, 50, 0)
+	if err != nil || emptyTotal != 0 || emptyPage == nil || len(emptyPage) != 0 {
+		t.Fatalf("empty library: page=%v total=%d err=%v", emptyPage, emptyTotal, err)
+	}
+}
+
+func TestListPagedQueryCount(t *testing.T) {
+	d, queries := dbtest.Counting(t)
+	ctx := context.Background()
+	now := "2024-01-01 00:00:00.000 +00:00"
+	const libID = "lib-count"
+	if err := d.Tx(ctx, func(ctx context.Context) error {
+		if _, err := d.Exec(ctx, `INSERT INTO libraries(id,name,displayOrder,mediaType,createdAt,updatedAt) VALUES(?,'L',1,'book',?,?)`, libID, now, now); err != nil {
+			return err
+		}
+		for i := range 5 {
+			if _, err := d.Exec(ctx, `INSERT INTO authors(id,name,lastFirst,libraryId,createdAt,updatedAt) VALUES(?,?,?,?,?,?)`,
+				fmt.Sprintf("a-%d", i), fmt.Sprintf("Author %d", i), fmt.Sprintf("%d, Author", i), libID, now, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	admin := auth.NewPrincipal(db.User{
+		ID:       "root",
+		Type:     db.Ptr("root"),
+		IsActive: true,
+		Permissions: db.JSON[db.Permissions]{V: db.Permissions{
+			AccessExplicitContent: true,
+			AccessAllTags:         true,
+		}},
+	})
+	for _, sortBy := range []string{"name", "numBooks"} {
+		before := queries.Load()
+		page, total, err := ListPaged(ctx, d, admin, libID, sortBy, false, 3, 0)
+		if err != nil || total != 5 || len(page) != 3 {
+			t.Fatalf("sort=%s: len=%d total=%d err=%v", sortBy, len(page), total, err)
+		}
+		if got := queries.Load() - before; got != 3 {
+			t.Fatalf("sort=%s executed %d queries, want 3", sortBy, got)
+		}
+	}
 }
 
 // Renaming, merging and deleting an author drop the library's cached filter menus.
@@ -559,5 +755,76 @@ func TestAuthorWritesInvalidateFilterData(t *testing.T) {
 	}
 	if _, ok := menu()[terry]; ok {
 		t.Fatal("deleted author still in the menu")
+	}
+}
+
+func BenchmarkListPaged(b *testing.B) {
+	d := dbtest.New(b)
+	ctx := context.Background()
+	const libID = "lib-bench"
+	now := "2024-01-01 00:00:00.000 +00:00"
+	desc := strings.Repeat("Author biography text for realistic row payload size. ", 10)
+	if err := d.Tx(ctx, func(ctx context.Context) error {
+		if _, err := d.Exec(ctx, `INSERT INTO libraries(id,name,displayOrder,mediaType,createdAt,updatedAt) VALUES(?,'Bench',1,'book',?,?)`, libID, now, now); err != nil {
+			return err
+		}
+		const nAuthors = 1230
+		for i := range nAuthors {
+			aid := fmt.Sprintf("a-%04d", i)
+			name := fmt.Sprintf("Author %04d", (i*7919)%nAuthors)
+			lf := fmt.Sprintf("%04d, Author", (i*7919)%nAuthors)
+			if _, err := d.Exec(ctx, `INSERT INTO authors(id,name,lastFirst,description,libraryId,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?)`,
+				aid, name, lf, desc, libID, now, now); err != nil {
+				return err
+			}
+		}
+		const nBooks = 8000
+		for i := range nBooks {
+			bid := fmt.Sprintf("b-%04d", i)
+			if _, err := d.Exec(ctx, `INSERT INTO books(id,title,explicit,abridged,createdAt,updatedAt) VALUES(?,?,0,0,?,?)`, bid, fmt.Sprintf("Book %04d", i), now, now); err != nil {
+				return err
+			}
+			aid := fmt.Sprintf("a-%04d", i%nAuthors)
+			if _, err := d.Exec(ctx, `INSERT INTO bookAuthors(id,createdAt,bookId,authorId) VALUES(?,?,?,?)`,
+				fmt.Sprintf("ba-%04d", i), now, bid, aid); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+	admin := auth.NewPrincipal(db.User{
+		ID:       "root",
+		Type:     db.Ptr("root"),
+		IsActive: true,
+		Permissions: db.JSON[db.Permissions]{V: db.Permissions{
+			AccessExplicitContent: true,
+			AccessAllTags:         true,
+		}},
+	})
+	for _, tc := range []struct {
+		name   string
+		sortBy string
+		desc   bool
+	}{
+		{"name_asc", "name", false},
+		{"name_desc", "name", true},
+		{"numBooks_desc", "numBooks", true},
+		{"numBooks_asc", "numBooks", false},
+		{"addedAt_desc", "addedAt", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ResetTimer()
+			for range b.N {
+				pages, total, err := ListPaged(ctx, d, admin, libID, tc.sortBy, tc.desc, 50, 0)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if total != 1230 || len(pages) != 50 {
+					b.Fatalf("total=%d len=%d", total, len(pages))
+				}
+			}
+		})
 	}
 }

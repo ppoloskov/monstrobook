@@ -9,8 +9,11 @@ package filterdata
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -114,69 +117,84 @@ func (d Data) clone() Data {
 	return d
 }
 
-// pair is one menu value: field names the list it belongs to.
-type pair struct {
-	Field string `db:"f"`
-	Value string `db:"v"`
-}
-
-type counts struct {
-	Items  int `db:"items"`
-	Issues int `db:"issues"`
-}
-
-// compute builds the document with set-based queries. A malformed JSON list
-// column counts as empty; a missing series name shows as "No Title".
+// compute builds the document in a single scan of the library's media rows.
+// A malformed JSON list column counts as empty; a missing series name shows as
+// "No Title".
 func compute(ctx context.Context, d *db.DB, libraryID, mediaType string) (Data, error) {
 	data := Data{LoadedAt: time.Now().UnixMilli(), Authors: []Named{}, Series: []Named{}}
-	var table string
-	var selects []string
+	genres := map[string]struct{}{}
+	tags := map[string]struct{}{}
+	narrators := map[string]struct{}{}
+	publishers := map[string]struct{}{}
+	languages := map[string]struct{}{}
+	decades := map[string]struct{}{}
+
 	switch mediaType {
 	case "book":
-		table = "books"
-		selects = []string{
-			list("genres", "books", "genres"), list("tags", "books", "tags"), list("narrators", "books", "narrators"),
-			scalar("publishers", "books", "m.publisher", "m.publisher <> ''"),
-			scalar("languages", "books", "m.language", "m.language <> ''"),
-			// Years that are digits only, 1..2999, become their decade.
-			scalar("decades", "books", "CAST(CAST(m.publishedYear AS INTEGER) / 10 * 10 AS TEXT)",
-				"m.publishedYear <> '' AND m.publishedYear NOT GLOB '*[^0-9]*' AND CAST(m.publishedYear AS INTEGER) BETWEEN 1 AND 2999"),
+		var rows []struct {
+			IsMissing     *bool   `db:"isMissing"`
+			IsInvalid     *bool   `db:"isInvalid"`
+			Genres        *string `db:"genres"`
+			Tags          *string `db:"tags"`
+			Narrators     *string `db:"narrators"`
+			Publisher     *string `db:"publisher"`
+			Language      *string `db:"language"`
+			PublishedYear *string `db:"publishedYear"`
+		}
+		if err := d.Select(ctx, &rows, `SELECT li.isMissing, li.isInvalid, m.genres, m.tags, m.narrators, m.publisher, m.language, m.publishedYear
+			FROM books m JOIN libraryItems li ON li.mediaId = m.id WHERE li.libraryId = ?`, libraryID); err != nil {
+			return Data{}, fmt.Errorf("filter data: scan books: %w", err)
+		}
+		data.BookCount = len(rows)
+		for _, r := range rows {
+			if db.Val(r.IsMissing) || db.Val(r.IsInvalid) {
+				data.NumIssues++
+			}
+			addJSONStrings(genres, r.Genres)
+			addJSONStrings(tags, r.Tags)
+			addJSONStrings(narrators, r.Narrators)
+			if v := db.Val(r.Publisher); v != "" {
+				publishers[v] = struct{}{}
+			}
+			if v := db.Val(r.Language); v != "" {
+				languages[v] = struct{}{}
+			}
+			if dec, ok := parseDecade(db.Val(r.PublishedYear)); ok {
+				decades[dec] = struct{}{}
+			}
 		}
 	case "podcast":
-		table = "podcasts"
-		selects = []string{list("genres", "podcasts", "genres"), list("tags", "podcasts", "tags"), scalar("languages", "podcasts", "m.language", "m.language <> ''")}
+		var rows []struct {
+			IsMissing *bool   `db:"isMissing"`
+			IsInvalid *bool   `db:"isInvalid"`
+			Genres    *string `db:"genres"`
+			Tags      *string `db:"tags"`
+			Language  *string `db:"language"`
+		}
+		if err := d.Select(ctx, &rows, `SELECT li.isMissing, li.isInvalid, m.genres, m.tags, m.language
+			FROM podcasts m JOIN libraryItems li ON li.mediaId = m.id WHERE li.libraryId = ?`, libraryID); err != nil {
+			return Data{}, fmt.Errorf("filter data: scan podcasts: %w", err)
+		}
+		data.PodcastCount = len(rows)
+		for _, r := range rows {
+			if db.Val(r.IsMissing) || db.Val(r.IsInvalid) {
+				data.NumIssues++
+			}
+			addJSONStrings(genres, r.Genres)
+			addJSONStrings(tags, r.Tags)
+			if v := db.Val(r.Language); v != "" {
+				languages[v] = struct{}{}
+			}
+		}
 	default:
 		return Data{}, fmt.Errorf("filter data: unsupported media type %q", mediaType)
 	}
-	var n counts
-	if err := d.Get(ctx, &n, `SELECT COUNT(*) AS items, COALESCE(SUM(li.isMissing = 1 OR li.isInvalid = 1), 0) AS issues
-		FROM `+table+` m JOIN libraryItems li ON li.mediaId = m.id WHERE li.libraryId = ?`, libraryID); err != nil {
-		return Data{}, fmt.Errorf("filter data: count items: %w", err)
-	}
-	data.NumIssues = n.Issues
-	var pairs []pair
-	if err := d.Select(ctx, &pairs, strings.Join(selects, " UNION "), slices.Repeat([]any{libraryID}, len(selects))...); err != nil {
-		return Data{}, fmt.Errorf("filter data: values: %w", err)
-	}
-	menus := map[string][]string{}
-	for _, p := range pairs {
-		menus[p.Field] = append(menus[p.Field], p.Value)
-	}
-	menu := func(field string) []string {
-		out := menus[field]
-		slices.SortFunc(out, foldCompare)
-		if out == nil {
-			out = []string{}
-		}
-		return out
-	}
-	data.Genres, data.Tags, data.Languages = menu("genres"), menu("tags"), menu("languages")
-	data.Narrators, data.Publishers, data.PublishedDecades = menu("narrators"), menu("publishers"), menu("decades")
+
+	data.Genres, data.Tags, data.Languages = sortedKeys(genres), sortedKeys(tags), sortedKeys(languages)
+	data.Narrators, data.Publishers, data.PublishedDecades = sortedKeys(narrators), sortedKeys(publishers), sortedKeys(decades)
 	if mediaType == "podcast" {
-		data.PodcastCount = n.Items
 		return data, nil
 	}
-	data.BookCount = n.Items
 	var err error
 	if data.Authors, err = named(ctx, d, `SELECT id, COALESCE(name, '') AS name FROM authors WHERE libraryId = ?`, libraryID); err != nil {
 		return Data{}, err
@@ -188,15 +206,54 @@ func compute(ctx context.Context, d *db.DB, libraryID, mediaType string) (Data, 
 	return data, nil
 }
 
-// list selects the distinct text elements of a JSON array column.
-func list(field, table, column string) string {
-	return `SELECT '` + field + `' AS f, j.value AS v FROM ` + table + ` m JOIN libraryItems li ON li.mediaId = m.id,
-		json_each(CASE WHEN json_valid(m.` + column + `) THEN m.` + column + ` ELSE '[]' END) j WHERE li.libraryId = ? AND j.type = 'text'`
+// addJSONStrings adds every JSON string element of raw (when it is a valid JSON
+// array) into dst. Malformed JSON or non-string elements are ignored.
+func addJSONStrings(dst map[string]struct{}, raw *string) {
+	if raw == nil || *raw == "" || *raw == "[]" {
+		return
+	}
+	var ss []string
+	if err := json.Unmarshal([]byte(*raw), &ss); err == nil {
+		for _, s := range ss {
+			dst[s] = struct{}{}
+		}
+		return
+	}
+	var anyVals []any
+	if err := json.Unmarshal([]byte(*raw), &anyVals); err != nil {
+		return // malformed JSON list is treated as empty
+	}
+	for _, v := range anyVals {
+		if s, ok := v.(string); ok {
+			dst[s] = struct{}{}
+		}
+	}
 }
 
-// scalar selects a per-item value of the rows that satisfy where.
-func scalar(field, table, expr, where string) string {
-	return `SELECT '` + field + `' AS f, ` + expr + ` AS v FROM ` + table + ` m JOIN libraryItems li ON li.mediaId = m.id WHERE li.libraryId = ? AND ` + where
+// parseDecade converts a digits-only year in 1..2999 into its decade string.
+func parseDecade(year string) (string, bool) {
+	if year == "" {
+		return "", false
+	}
+	for i := 0; i < len(year); i++ {
+		if year[i] < '0' || year[i] > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.Atoi(year)
+	if err != nil || n < 1 || n > 2999 {
+		return "", false
+	}
+	return strconv.Itoa(n / 10 * 10), true
+}
+
+func sortedKeys(set map[string]struct{}) []string {
+	out := slices.Collect(maps.Keys(set))
+	if out == nil {
+		return []string{}
+	}
+	slices.SortFunc(out, foldCompare)
+	return out
 }
 
 // named reads id/name entries of the library's authors or series, sorted.

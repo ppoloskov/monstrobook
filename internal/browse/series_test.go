@@ -279,3 +279,60 @@ func TestSeriesRenameInvalidatesFilterData(t *testing.T) {
 		t.Error("the filter menu still shows the old series name")
 	}
 }
+
+func TestSeriesListAggregationsAndHideSingleBook(t *testing.T) {
+	r := newRig(t)
+	s := seeder{t, r.d}
+	// Add a 0-book series (s-empty) and two 1-book series (s-one1, s-one2) in l1,
+	// plus a multi-book series in another library (l3) to verify library scoping.
+	s.series("s-empty", "Empty Series", "Empty Series", "l1", "2024-01-03T00:00:00Z")
+	s.series("s-one1", "One Book A", "One Book A", "l1", "2024-01-04T00:00:00Z")
+	s.series("s-one2", "One Book B", "One Book B", "l1", "2024-01-02T00:00:00Z")
+	s.linkSeries("b6", "s-one1", "1")
+	s.linkSeries("b1", "s-one2", "1")
+
+	s.series("s-other-lib", "Other Lib Series", "Other Lib Series", "l3", old)
+	s.book(bookRow{id: "b-other", title: "Other", titleIgnore: "Other", duration: 999, narrators: "[]", audio: "[]", ebook: "null", tags: "[]", genres: "[]", files: "[]", created: rcn, lib: "l3", folder: "fl3", itemID: "i-other", mtimeDay: 1})
+	s.linkSeries("b-other", "s-other-lib", "1")
+
+	list := func(q string) seriesResults {
+		var out seriesResults
+		r.get(users()["root"], "/api/libraries/l1/series?"+q, &out)
+		return out
+	}
+
+	// Empty series has 0 books and 0 duration (not NULL):
+	// numBooks ASC: s-empty (0), s-one1 (1), s-one2 (1) [tie in rowid ASC], s1 (2), s2 (3).
+	if got := list("sort=numBooks").ids(); !slices.Equal(got, []string{"s-empty", "s-one1", "s-one2", "s1", "s2"}) {
+		t.Fatalf("numBooks asc = %v", got)
+	}
+	// numBooks DESC: s2 (3), s1 (2), s-one1 (1), s-one2 (1) [tie in rowid ASC], s-empty (0).
+	if got := list("sort=numBooks&desc=1").ids(); !slices.Equal(got, []string{"s2", "s1", "s-one1", "s-one2", "s-empty"}) {
+		t.Fatalf("numBooks desc = %v", got)
+	}
+	// totalDuration ASC: s-empty (0), s-one2 (10), s-one1 (15), s1 (30), s2 (35).
+	if got := list("sort=totalDuration").ids(); !slices.Equal(got, []string{"s-empty", "s-one2", "s-one1", "s1", "s2"}) {
+		t.Fatalf("totalDuration asc = %v", got)
+	}
+	// lastBookAdded ASC: NULL (s-empty) comes first in SQLite ASC.
+	if got := list("sort=lastBookAdded").ids(); got[0] != "s-empty" || len(got) != 5 {
+		t.Fatalf("lastBookAdded asc = %v", got)
+	}
+	// lastBookAdded DESC: NULL (s-empty) comes last in SQLite DESC.
+	if got := list("sort=lastBookAdded&desc=1").ids(); got[len(got)-1] != "s-empty" || len(got) != 5 {
+		t.Fatalf("lastBookAdded desc = %v", got)
+	}
+	// addedAt sorts by series.createdAt: s-one1 (Jan 4), s-empty (Jan 3), s-one2 (Jan 2), s1/s2 (Jan 1, rowid ASC).
+	if got := list("sort=addedAt&desc=1").ids(); !slices.Equal(got, []string{"s-one1", "s-empty", "s-one2", "s1", "s2"}) {
+		t.Fatalf("addedAt desc = %v", got)
+	}
+
+	// HideSingleBookSeries filters out 0-book and 1-book series across all sort modes.
+	s.exec(`UPDATE libraries SET settings = '{"hideSingleBookSeries":true}' WHERE id = 'l1'`)
+	for _, q := range []string{"sort=name", "sort=numBooks&desc=1", "sort=totalDuration&desc=1", "sort=lastBookAdded&desc=1"} {
+		out := list(q)
+		if out.Total != 2 || len(out.ids()) != 2 {
+			t.Fatalf("hideSingleBookSeries (%s): total=%d ids=%v", q, out.Total, out.ids())
+		}
+	}
+}

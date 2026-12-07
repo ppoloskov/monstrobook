@@ -182,11 +182,22 @@ func (b *Book) mediaFiles(itemID string) BookMedia {
 // counts is the one place the derived numbers are computed: tracks are the
 // non-excluded audio files, size adds audio and ebook sizes.
 func (b *Book) counts() BookCounts {
-	c := BookCounts{NumAudioFiles: len(b.AudioFiles.V), NumChapters: len(b.Chapters.V), Duration: b.Duration}
-	for _, file := range b.AudioFiles.V {
-		c.Size += file.Metadata.Size
-		if !file.Exclude {
-			c.NumTracks++
+	var c BookCounts
+	if b.minifiedCounts != nil {
+		c = BookCounts{
+			NumTracks:     b.minifiedCounts.NumTracks,
+			NumAudioFiles: b.minifiedCounts.NumAudioFiles,
+			NumChapters:   b.minifiedCounts.NumChapters,
+			Duration:      b.Duration,
+			Size:          b.minifiedCounts.AudioSize,
+		}
+	} else {
+		c = BookCounts{NumAudioFiles: len(b.AudioFiles.V), NumChapters: len(b.Chapters.V), Duration: b.Duration}
+		for _, file := range b.AudioFiles.V {
+			c.Size += file.Metadata.Size
+			if !file.Exclude {
+				c.NumTracks++
+			}
 		}
 	}
 	if ebook := b.EbookFile.V; ebook != nil {

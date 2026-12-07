@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
-	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -28,14 +27,30 @@ func narratorID(name string) string {
 func (h *Handler) narrators(w http.ResponseWriter, r *http.Request, scope Scope) error {
 	rows, err := selectAll[struct {
 		Narrators db.JSON[[]string] `db:"narrators"`
-	}](r.Context(), h.db, `SELECT b.narrators FROM books b JOIN libraryItems li ON li.mediaId=b.id WHERE li.libraryId = ? AND json_array_length(COALESCE(b.narrators,'[]'))>0`, scope.ID)
+	}](r.Context(), h.db, `SELECT b.narrators FROM books b JOIN libraryItems li ON li.mediaId=b.id WHERE li.libraryId = ? AND b.narrators IS NOT NULL AND b.narrators != '' AND b.narrators != '[]'`, scope.ID)
 	if err != nil {
 		return httpx.Internal("database read failed", err)
 	}
 	counts := map[string]int{}
 	for _, row := range rows {
-		for name := range maps.Keys(setOf(row.Narrators.V)) {
-			counts[name]++
+		names := row.Narrators.V
+		switch len(names) {
+		case 0:
+		case 1:
+			if names[0] != "" {
+				counts[names[0]]++
+			}
+		case 2:
+			if names[0] != "" {
+				counts[names[0]]++
+			}
+			if names[1] != "" && names[1] != names[0] {
+				counts[names[1]]++
+			}
+		default:
+			for name := range setOf(names) {
+				counts[name]++
+			}
 		}
 	}
 	type narrator struct {
@@ -44,10 +59,12 @@ func (h *Handler) narrators(w http.ResponseWriter, r *http.Request, scope Scope)
 		NumBooks int    `json:"numBooks"`
 	}
 	list := make([]narrator, 0, len(counts))
-	for _, name := range slices.Sorted(maps.Keys(counts)) {
-		list = append(list, narrator{narratorID(name), name, counts[name]})
+	for name, numBooks := range counts {
+		list = append(list, narrator{narratorID(name), name, numBooks})
 	}
-	slices.SortStableFunc(list, func(a, b narrator) int { return text.NaturalBaseCompare(a.Name, b.Name) })
+	slices.SortFunc(list, func(a, b narrator) int {
+		return cmp.Or(text.NaturalBaseCompare(a.Name, b.Name), cmp.Compare(a.Name, b.Name))
+	})
 	return httpx.JSON(w, r, struct {
 		Narrators []narrator `json:"narrators"`
 	}{list})
@@ -177,12 +194,30 @@ func (h *Handler) podcastTitles(w http.ResponseWriter, r *http.Request, scope Sc
 // updatedAt or numBooks; ?desc=1 reverses) and paged when limit and page are
 // given, in which case the answer is the page with its paging fields.
 func (h *Handler) authors(w http.ResponseWriter, r *http.Request, scope Scope) error {
+	query := r.URL.Query()
+	sortBy, desc := query.Get("sort"), query.Get("desc") == "1"
+	// Paged when `limit && !isNaN(page)` (LibraryController.js:1022).
+	if scope.Limit > 0 && scope.HasPage {
+		results, total, err := author.ListPaged(r.Context(), h.db, scope.User, scope.ID, sortBy, desc, scope.Limit, scope.Page*scope.Limit)
+		if err != nil {
+			return httpx.Internal("database read failed", err)
+		}
+		return httpx.JSON(w, r, struct {
+			Results  []author.Listed `json:"results"`
+			Total    int             `json:"total"`
+			Limit    int             `json:"limit"`
+			Page     int             `json:"page"`
+			SortBy   string          `json:"sortBy,omitempty"`
+			SortDesc bool            `json:"sortDesc"`
+			FilterBy string          `json:"filterBy,omitempty"`
+			Minified bool            `json:"minified"`
+			Include  string          `json:"include,omitempty"`
+		}{results, total, scope.Limit, scope.Page, sortBy, desc, query.Get("filter"), query.Get("minified") == "1", query.Get("include")})
+	}
 	list, err := author.List(r.Context(), h.db, scope.User, scope.ID)
 	if err != nil {
 		return httpx.Internal("database read failed", err)
 	}
-	query := r.URL.Query()
-	sortBy, desc := query.Get("sort"), query.Get("desc") == "1"
 	slices.SortStableFunc(list, func(a, b author.Listed) int {
 		var order int
 		switch sortBy { // another key keeps the order of the library
@@ -202,22 +237,7 @@ func (h *Handler) authors(w http.ResponseWriter, r *http.Request, scope Scope) e
 		}
 		return order
 	})
-	// Paged when `limit && !isNaN(page)` (LibraryController.js:1022).
-	if scope.Limit == 0 || !scope.HasPage {
-		return httpx.JSON(w, r, struct {
-			Authors []author.Listed `json:"authors"`
-		}{list})
-	}
-	start := min(scope.Page*scope.Limit, len(list))
 	return httpx.JSON(w, r, struct {
-		Results  []author.Listed `json:"results"`
-		Total    int             `json:"total"`
-		Limit    int             `json:"limit"`
-		Page     int             `json:"page"`
-		SortBy   string          `json:"sortBy,omitempty"`
-		SortDesc bool            `json:"sortDesc"`
-		FilterBy string          `json:"filterBy,omitempty"`
-		Minified bool            `json:"minified"`
-		Include  string          `json:"include,omitempty"`
-	}{list[start:min(start+scope.Limit, len(list))], len(list), scope.Limit, scope.Page, sortBy, desc, query.Get("filter"), query.Get("minified") == "1", query.Get("include")})
+		Authors []author.Listed `json:"authors"`
+	}{list})
 }

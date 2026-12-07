@@ -3,7 +3,10 @@ package browse
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"monstrobook/internal/author"
@@ -87,29 +90,26 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request, s library.Scope
 	for i, it := range loaded {
 		hits[i] = itemHit{it.Expanded(prefixes)}
 	}
-	tags, err := h.valueCounts(ctx, s.Library.ID, table, "tags", pattern, limit)
-	if err != nil {
-		return httpx.Internal("database read failed", err)
-	}
-	genres, err := h.valueCounts(ctx, s.Library.ID, table, "genres", pattern, limit)
-	if err != nil {
-		return httpx.Internal("database read failed", err)
-	}
 	if s.Podcast() {
+		tags, err := h.valueCounts(ctx, s.Library.ID, table, "tags", pattern, limit)
+		if err != nil {
+			return httpx.Internal("database read failed", err)
+		}
+		genres, err := h.valueCounts(ctx, s.Library.ID, table, "genres", pattern, limit)
+		if err != nil {
+			return httpx.Internal("database read failed", err)
+		}
 		episodes, err := h.searchEpisodes(ctx, s, pattern, perm, permArgs, limit, prefixes)
 		if err != nil {
 			return httpx.Internal("database read failed", err)
 		}
 		return httpx.JSON(w, r, podcastSearch{hits, tags, genres, episodes})
 	}
-	out := bookSearch{Book: hits, Tags: tags, Genres: genres, Narrators: []narratorCount{}}
-	counts, err := h.valueCounts(ctx, s.Library.ID, table, "narrators", pattern, limit)
+	tags, genres, narrators, err := h.bookValueCounts(ctx, s.Library.ID, pattern, limit)
 	if err != nil {
 		return httpx.Internal("database read failed", err)
 	}
-	for _, c := range counts {
-		out.Narrators = append(out.Narrators, narratorCount{c.Name, c.NumItems})
-	}
+	out := bookSearch{Book: hits, Tags: tags, Genres: genres, Narrators: narrators}
 	if out.Authors, err = h.searchAuthors(ctx, s.Library.ID, pattern, limit); err != nil {
 		return httpx.Internal("database read failed", err)
 	}
@@ -119,16 +119,137 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request, s library.Scope
 	return httpx.JSON(w, r, out)
 }
 
-// valueCounts counts the values of a JSON array column (tags, genres,
-// narrators) of the library's media that contain the pattern, most common
-// first. Like upstream it ignores the user's content permissions.
-func (h *Handler) valueCounts(ctx context.Context, libraryID, table, column, pattern string, limit int) ([]valueCount, error) {
-	if column == "narrators" && table != "books" {
-		return []valueCount{}, nil
+// bookValueCounts counts matching tags, genres, and narrators in one pre-filtered
+// pass over the library's books instead of three full json_each table scans.
+// Like upstream it ignores the user's content permissions.
+func (h *Handler) bookValueCounts(ctx context.Context, libraryID, pattern string, limit int) ([]valueCount, []valueCount, []narratorCount, error) {
+	var rows []struct {
+		Tags      *string `db:"tags"`
+		Genres    *string `db:"genres"`
+		Narrators *string `db:"narrators"`
 	}
+	err := h.db.Select(ctx, &rows, `SELECT b.tags, b.genres, b.narrators FROM books b JOIN libraryItems li ON li.mediaId = b.id
+		WHERE li.libraryId = ? AND (lower(b.tags) LIKE lower(?) OR lower(b.genres) LIKE lower(?) OR lower(b.narrators) LIKE lower(?))`,
+		libraryID, pattern, pattern, pattern)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pat := asciiLower(pattern)
+	tagMap, genreMap, narratorMap := map[string]int64{}, map[string]int64{}, map[string]int64{}
+	for _, r := range rows {
+		countJSONMatches(tagMap, r.Tags, pat)
+		countJSONMatches(genreMap, r.Genres, pat)
+		countJSONMatches(narratorMap, r.Narrators, pat)
+	}
+	tags := topValueCounts(tagMap, limit)
+	genres := topValueCounts(genreMap, limit)
+	rawNarrators := topValueCounts(narratorMap, limit)
+	narrators := make([]narratorCount, len(rawNarrators))
+	for i, c := range rawNarrators {
+		narrators[i] = narratorCount{Name: c.Name, NumBooks: c.NumItems}
+	}
+	return tags, genres, narrators, nil
+}
+
+func countJSONMatches(dst map[string]int64, raw *string, lowerPattern string) {
+	if raw == nil || *raw == "" || *raw == "[]" {
+		return
+	}
+	var ss []string
+	if err := json.Unmarshal([]byte(*raw), &ss); err == nil {
+		for _, s := range ss {
+			if sqlLikeASCII(asciiLower(s), lowerPattern) {
+				dst[s]++
+			}
+		}
+		return
+	}
+	var vals []any
+	if err := json.Unmarshal([]byte(*raw), &vals); err != nil {
+		return // malformed JSON list is treated as empty
+	}
+	for _, v := range vals {
+		if v == nil {
+			continue
+		}
+		s := fmt.Sprint(v)
+		if sqlLikeASCII(asciiLower(s), lowerPattern) {
+			dst[s]++
+		}
+	}
+}
+
+func topValueCounts(counts map[string]int64, limit int) []valueCount {
+	out := make([]valueCount, 0, len(counts))
+	for name, n := range counts {
+		out = append(out, valueCount{Name: name, NumItems: n})
+	}
+	slices.SortFunc(out, func(a, b valueCount) int {
+		if c := cmp.Compare(b.NumItems, a.NumItems); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func asciiLower(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+// sqlLikeASCII matches s against a SQLite LIKE pattern (% and _ wildcards),
+// where both s and pat are already ASCII-lowercased.
+func sqlLikeASCII(s, pat string) bool {
+	sr, pr := []rune(s), []rune(pat)
+	si, pi, starP, starS := 0, 0, -1, 0
+	for si < len(sr) {
+		if pi < len(pr) && (pr[pi] == '_' || pr[pi] == sr[si]) {
+			si++
+			pi++
+		} else if pi < len(pr) && pr[pi] == '%' {
+			starP = pi
+			starS = si
+			pi++
+		} else if starP != -1 {
+			pi = starP + 1
+			starS++
+			si = starS
+		} else {
+			return false
+		}
+	}
+	for pi < len(pr) && pr[pi] == '%' {
+		pi++
+	}
+	return pi == len(pr)
+}
+
+// valueCounts counts the values of a JSON array column (tags, genres) of a
+// podcast library that contain the pattern, most common first. Like upstream
+// it ignores the user's content permissions.
+func (h *Handler) valueCounts(ctx context.Context, libraryID, table, column, pattern string, limit int) ([]valueCount, error) {
 	rows := []valueCount{}
 	err := h.db.Select(ctx, &rows, `SELECT j.value AS name, COUNT(*) AS numItems FROM `+table+` b JOIN libraryItems li ON li.mediaId=b.id, json_each(b.`+column+`) j
-		WHERE li.libraryId=? AND lower(CAST(j.value AS TEXT)) LIKE lower(?) GROUP BY j.value ORDER BY COUNT(*) DESC LIMIT ?`, libraryID, pattern, limit)
+		WHERE li.libraryId=? AND lower(b.`+column+`) LIKE lower(?) AND lower(CAST(j.value AS TEXT)) LIKE lower(?) GROUP BY j.value ORDER BY COUNT(*) DESC LIMIT ?`, libraryID, pattern, pattern, limit)
 	return rows, err
 }
 

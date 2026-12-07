@@ -238,3 +238,107 @@ func TestLoadQueryCountIsConstant(t *testing.T) {
 		t.Fatalf("queries: 1 item = %d, 120 items = %d", one, many)
 	}
 }
+
+func TestLoadMinifiedMatchesFullLoad(t *testing.T) {
+	d := dbtest.New(t)
+	ctx := context.Background()
+
+	// Book 1: 2 audio files (1 excluded), 1 library file, no ebook.
+	id1 := addBook(t, d, 1, "The Hobbit")
+	// Book 2: 2 audio files, 2 chapters, 3 library files, ebook, author and series.
+	exec(t, d, `INSERT INTO books (id,title,explicit,abridged,duration,tags,genres,narrators,audioFiles,chapters,ebookFile,createdAt,updatedAt) VALUES ('book2','Dune',0,0,20,'[]','["sci-fi"]','["Nar"]','[{"ino":"a1","duration":10,"metadata":{"size":40}},{"ino":"a2","duration":10,"metadata":{"size":60}}]','[{"id":0},{"id":1}]','{"ino":"eb","metadata":{"filename":"d.epub","size":25},"ebookFormat":"epub"}',?,?)`, stamp, stamp)
+	exec(t, d, `INSERT INTO libraryItems (id,path,relPath,mediaId,mediaType,isFile,isMissing,isInvalid,size,libraryFiles,createdAt,updatedAt) VALUES ('li-b2','/p/2','2','book2','book',0,0,0,125,'[{"ino":"a1"},{"ino":"a2"},{"ino":"eb"}]',?,?)`, stamp, stamp)
+	exec(t, d, `INSERT INTO authors (id,name,createdAt,updatedAt) VALUES ('a1','Frank Herbert',?,?)`, stamp, stamp)
+	exec(t, d, `INSERT INTO bookAuthors (id,createdAt,bookId,authorId) VALUES ('ba1',?,'book2','a1')`, stamp)
+	exec(t, d, `INSERT INTO series (id,name,createdAt,updatedAt) VALUES ('s1','Dune',?,?)`, stamp, stamp)
+	exec(t, d, `INSERT INTO bookSeries (id,sequence,createdAt,bookId,seriesId) VALUES ('bs1','1',?,'book2','s1')`, stamp)
+	// Book 3: NULL JSON columns.
+	exec(t, d, `INSERT INTO books (id,title,explicit,abridged,tags,genres,narrators,createdAt,updatedAt) VALUES ('book3','Empty',0,0,'[]','[]','[]',?,?)`, stamp, stamp)
+	exec(t, d, `INSERT INTO libraryItems (id,path,relPath,mediaId,mediaType,isFile,isMissing,isInvalid,createdAt,updatedAt) VALUES ('li-b3','/p/3','3','book3','book',0,0,0,?,?)`, stamp, stamp)
+	// Book 4: malformed JSON columns match full-load zero fallback.
+	exec(t, d, `INSERT INTO books (id,title,explicit,abridged,tags,genres,narrators,audioFiles,chapters,createdAt,updatedAt) VALUES ('book4','Corrupt',0,0,'[]','[]','[]','{bad','[1,',?,?)`, stamp, stamp)
+	exec(t, d, `INSERT INTO libraryItems (id,path,relPath,mediaId,mediaType,isFile,isMissing,isInvalid,libraryFiles,createdAt,updatedAt) VALUES ('li-b4','/p/4','4','book4','book',0,0,0,'{bad',?,?)`, stamp, stamp)
+	// Podcast item.
+	exec(t, d, `INSERT INTO podcasts (id,title,explicit,autoDownloadEpisodes,tags,genres,numEpisodes,createdAt,updatedAt) VALUES ('p1','A Show',1,0,'[]','[]',7,?,?)`, stamp, stamp)
+	exec(t, d, `INSERT INTO libraryItems (id,path,relPath,mediaId,mediaType,isFile,isMissing,isInvalid,size,libraryFiles,createdAt,updatedAt) VALUES ('li-p1','/p','p','p1','podcast',0,0,0,99,'[{"ino":"p"}]',?,?)`, stamp, stamp)
+
+	ids := []string{id1, "li-b2", "li-b3", "li-b4", "li-p1"}
+	full, err := Load(ctx, d, ids, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mini, err := Load(ctx, d, ids, Options{Minified: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full) != len(mini) {
+		t.Fatalf("len(full)=%d, len(mini)=%d", len(full), len(mini))
+	}
+	prefixes := []string{"the", "a"}
+	for i := range full {
+		dbtest.EqualJSON(t, "Minified "+ids[i], full[i].Minified(prefixes), mini[i].Minified(prefixes))
+		dbtest.EqualJSON(t, "ListRow "+ids[i], full[i].ListRow(prefixes), mini[i].ListRow(prefixes))
+		if got, want := mini[i].Access(), full[i].Access(); got.LibraryID != want.LibraryID || got.Explicit != want.Explicit || !slices.Equal(got.Tags, want.Tags) {
+			t.Errorf("item %s Access = %+v, want %+v", ids[i], got, want)
+		}
+		if len(mini[i].LibraryFiles.V) != 0 {
+			t.Errorf("item %s Minified unmarshaled libraryFiles: %d", ids[i], len(mini[i].LibraryFiles.V))
+		}
+		if mini[i].Book != nil && (len(mini[i].Book.AudioFiles.V) != 0 || len(mini[i].Book.Chapters.V) != 0) {
+			t.Errorf("item %s Minified unmarshaled book audioFiles=%d chapters=%d", ids[i], len(mini[i].Book.AudioFiles.V), len(mini[i].Book.Chapters.V))
+		}
+	}
+}
+
+func TestCountJSONArray(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  []byte
+		want int
+	}{
+		{name: "nil", raw: nil, want: 0},
+		{name: "empty", raw: []byte(""), want: 0},
+		{name: "whitespace", raw: []byte(" \t\r\n "), want: 0},
+		{name: "empty array", raw: []byte("[]"), want: 0},
+		{name: "empty array with whitespace", raw: []byte(" [ \n\t ] "), want: 0},
+		{name: "single scalar", raw: []byte("[1]"), want: 1},
+		{name: "single scalar with whitespace", raw: []byte(" [ 1 ] "), want: 1},
+		{name: "multiple scalars", raw: []byte("[1, true, false, null, -2.5e3]"), want: 5},
+		{name: "single empty string", raw: []byte(`[""]`), want: 1},
+		{name: "nested objects and arrays", raw: []byte(`[{"a":[1,2,{"x":3}],"b":"[x,y]"}, [[1],[2,3]], {}]`), want: 3},
+		{name: "escaped quotes and backslashes", raw: []byte(`["a\"b,c", "d\\", "e\\\"", "\"[1,2]\""]`), want: 4},
+		{name: "non-array null", raw: []byte("null"), want: 0},
+		{name: "non-array object", raw: []byte(`{"a":1}`), want: 0},
+		{name: "non-array string", raw: []byte(`"[1,2]"`), want: 0},
+		{name: "open bracket only", raw: []byte("["), want: 0},
+		{name: "close bracket only", raw: []byte("]"), want: 0},
+		{name: "unclosed array", raw: []byte("[1, 2"), want: 0},
+		{name: "unclosed string", raw: []byte(`["abc]`), want: 0},
+		{name: "trailing escape in string", raw: []byte(`["abc\]`), want: 0},
+		{name: "trailing comma", raw: []byte("[1,]"), want: 0},
+		{name: "leading comma", raw: []byte("[,1]"), want: 0},
+		{name: "double comma", raw: []byte("[1,,2]"), want: 0},
+		{name: "trailing content after array", raw: []byte("[1] [2]"), want: 0},
+		{name: "mismatched brace at top level", raw: []byte("[}]"), want: 0},
+		{name: "mismatched nested brace", raw: []byte("[{]]"), want: 0},
+		{name: "missing comma between scalars", raw: []byte("[1 2]"), want: 0},
+		{name: "missing comma after object", raw: []byte("[{}1]"), want: 0},
+		{name: "missing comma before object", raw: []byte("[1{}]"), want: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := countJSONArray(tc.raw); got != tc.want {
+				t.Fatalf("countJSONArray(%q) = %d, want %d", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	sample := []byte(`[{"id":0,"start":0,"end":12.5,"title":"Chapter \"1\", [intro]"},{"id":1,"start":12.5,"end":30,"title":"Part \\"}]`)
+	if allocs := testing.AllocsPerRun(100, func() {
+		if countJSONArray(sample) != 2 {
+			t.Fatal("unexpected count")
+		}
+	}); allocs != 0 {
+		t.Fatalf("countJSONArray allocated %.1f times, want 0", allocs)
+	}
+}

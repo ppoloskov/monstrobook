@@ -84,7 +84,11 @@ func (h *Handler) items(w http.ResponseWriter, r *http.Request, s library.Scope)
 		countExpr, selectCol = "DISTINCT li.id", "DISTINCT li.id"
 		filterClause, filterArgs = "", nil
 	}
-	from := ` FROM libraryItems li JOIN ` + table + ` b ON b.id=li.mediaId` + joinFeed + ` WHERE li.libraryId=? AND li.mediaType=?` + filterClause + permClause
+	joinMedia := ` JOIN ` + table + ` b ON b.id=li.mediaId`
+	if !s.Podcast() && filterClause == "" && joinFeed == "" && permClause == "" && !collapse && isLibraryItemSort(sortBy) {
+		joinMedia = ""
+	}
+	from := ` FROM libraryItems li` + joinMedia + joinFeed + ` WHERE li.libraryId=? AND li.mediaType=?` + filterClause + permClause
 	args := append(append([]any{s.Library.ID, db.Val(s.Library.MediaType)}, filterArgs...), permArgs...)
 	out := newItemsPage(q, s, collapse, include)
 	if err := h.db.Get(ctx, &out.Total, `SELECT COUNT(`+countExpr+`)`+from, args...); err != nil {
@@ -95,7 +99,7 @@ func (h *Handler) items(w http.ResponseWriter, r *http.Request, s library.Scope)
 	if err := h.db.Select(ctx, &ids, query, args...); err != nil {
 		return httpx.Internal("database read failed", err)
 	}
-	loaded, err := item.Load(ctx, h.db, ids, item.Options{})
+	loaded, err := item.Load(ctx, h.db, ids, item.Options{Minified: true})
 	if err != nil {
 		return httpx.Internal("database read failed", err)
 	}
@@ -121,4 +125,13 @@ func (h *Handler) items(w http.ResponseWriter, r *http.Request, s library.Scope)
 	}
 	out.Results = rows
 	return httpx.JSON(w, r, out)
+}
+
+func isLibraryItemSort(sortBy string) bool {
+	switch sortBy {
+	case "", "addedAt", "size", "birthtimeMs", "mtimeMs",
+		"media.metadata.title", "media.metadata.authorName", "media.metadata.authorNameLF":
+		return true
+	}
+	return false
 }

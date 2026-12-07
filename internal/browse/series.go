@@ -103,14 +103,9 @@ type seriesPage struct {
 	Include  string            `json:"include"`
 }
 
-// Series sort keys. A podcast library has no series rows, so the same query
-// yields the empty list.
-const (
-	seriesBookCount   = `(SELECT COUNT(*) FROM bookSeries bs WHERE bs.seriesId=s.id)`
-	seriesDuration    = `(SELECT COALESCE(SUM(b.duration),0) FROM bookSeries bs JOIN books b ON b.id=bs.bookId WHERE bs.seriesId=s.id)`
-	seriesLastAdded   = `(SELECT MAX(b.createdAt) FROM bookSeries bs JOIN books b ON b.id=bs.bookId WHERE bs.seriesId=s.id)`
-	seriesLastUpdated = `(SELECT MAX(b.updatedAt) FROM bookSeries bs JOIN books b ON b.id=bs.bookId WHERE bs.seriesId=s.id)`
-)
+// seriesBookCount is used by shelves.go (recentSeries). A podcast library has
+// no series rows, so the same query yields the empty list.
+const seriesBookCount = `(SELECT COUNT(*) FROM bookSeries bs WHERE bs.seriesId=s.id)`
 
 // seriesFilter turns the series filter into clauses on the books b of a
 // series: has is for "the series has a visible book where", none for "the
@@ -145,10 +140,25 @@ func (h *Handler) seriesList(w http.ResponseWriter, r *http.Request, s library.S
 	if err != nil {
 		return err
 	}
+	hideSingle := db.Val(s.Library.Settings.V.HideSingleBookSeries)
+	needBookAgg := sortBy == "totalDuration" || sortBy == "lastBookAdded" || sortBy == "lastBookUpdated"
+	needAgg := hideSingle || sortBy == "numBooks" || needBookAgg
+	var aggJoin string
+	var aggArgs []any
+	if needAgg {
+		cols := `COUNT(*) AS numBooks`
+		joinBooks := ``
+		if needBookAgg {
+			cols += `, COALESCE(SUM(b.duration), 0) AS totalDuration, MAX(b.createdAt) AS lastBookAdded, MAX(b.updatedAt) AS lastBookUpdated`
+			joinBooks = ` LEFT JOIN books b ON b.id = bs.bookId`
+		}
+		aggJoin = ` LEFT JOIN (SELECT bs.seriesId, ` + cols + ` FROM bookSeries bs JOIN series s2 ON s2.id = bs.seriesId` + joinBooks + ` WHERE s2.libraryId = ? GROUP BY bs.seriesId) agg ON agg.seriesId = s.id`
+		aggArgs = []any{s.Library.ID}
+	}
 	perm, permArgs := s.User.MediaClause("b")
-	where, args := ` FROM series s WHERE s.libraryId=?`, []any{s.Library.ID}
-	if db.Val(s.Library.Settings.V.HideSingleBookSeries) {
-		where += ` AND ` + seriesBookCount + `>1`
+	where, args := ` WHERE s.libraryId=?`, []any{s.Library.ID}
+	if hideSingle {
+		where += ` AND COALESCE(agg.numBooks, 0)>1`
 	}
 	const books = `(SELECT 1 FROM bookSeries bs JOIN books b ON b.id=bs.bookId WHERE bs.seriesId=s.id`
 	if has != "" || perm != "" {
@@ -162,10 +172,10 @@ func (h *Handler) seriesList(w http.ResponseWriter, r *http.Request, s library.S
 	key := map[string]string{
 		"name":            `s.name COLLATE NOCASE`,
 		"addedAt":         `s.createdAt`,
-		"numBooks":        seriesBookCount,
-		"totalDuration":   seriesDuration,
-		"lastBookAdded":   seriesLastAdded,
-		"lastBookUpdated": seriesLastUpdated,
+		"numBooks":        `COALESCE(agg.numBooks, 0)`,
+		"totalDuration":   `COALESCE(agg.totalDuration, 0)`,
+		"lastBookAdded":   `agg.lastBookAdded`,
+		"lastBookUpdated": `agg.lastBookUpdated`,
 	}[sortBy]
 	if server.SortingIgnorePrefix && sortBy == "name" {
 		key = `s.nameIgnorePrefix COLLATE NOCASE`
@@ -180,19 +190,24 @@ func (h *Handler) seriesList(w http.ResponseWriter, r *http.Request, s library.S
 	}
 	duration := `0`
 	if sortBy == "totalDuration" {
-		duration = seriesDuration
+		duration = `COALESCE(agg.totalDuration, 0)`
 	}
 	out := seriesPage{Results: []seriesListEntry{}, Limit: s.Limit, Page: s.Page, SortBy: sortBy, SortDesc: desc, FilterBy: filter,
 		Minified: q.Get("minified") == "1", Include: strings.Join(include, ",")}
-	if err := h.db.Get(ctx, &out.Total, `SELECT COUNT(*)`+where, args...); err != nil {
+	countFrom, countArgs := ` FROM series s`+where, args
+	if hideSingle {
+		countFrom, countArgs = ` FROM series s`+aggJoin+where, append(slices.Clone(aggArgs), args...)
+	}
+	if err := h.db.Get(ctx, &out.Total, `SELECT COUNT(*)`+countFrom, countArgs...); err != nil {
 		return httpx.Internal("database read failed", err)
 	}
-	query, args := pagedQuery(`SELECT s.*, `+duration+` AS totalDuration`+where+order, args, s)
+	selectFrom, selectArgs := ` FROM series s`+aggJoin+where, append(slices.Clone(aggArgs), args...)
+	query, queryArgs := pagedQuery(`SELECT s.*, `+duration+` AS totalDuration`+selectFrom+order, selectArgs, s)
 	var rows []struct {
 		db.Series
 		TotalDuration float64 `db:"totalDuration"`
 	}
-	if err := h.db.Select(ctx, &rows, query, args...); err != nil {
+	if err := h.db.Select(ctx, &rows, query, queryArgs...); err != nil {
 		return httpx.Internal("database read failed", err)
 	}
 	entries, err := h.listEntries(ctx, s.User, slices.Contains(include, "rssfeed"), server.SortingPrefixes, rows)
@@ -221,7 +236,7 @@ func (h *Handler) listEntries(ctx context.Context, user *auth.Principal, withFee
 	for i, row := range linked {
 		itemIDs[i] = row.ItemID
 	}
-	loaded, err := item.Load(ctx, h.db, itemIDs, item.Options{})
+	loaded, err := item.Load(ctx, h.db, itemIDs, item.Options{Minified: true})
 	if err != nil {
 		return nil, err
 	}

@@ -3,9 +3,11 @@ package library
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -408,5 +410,306 @@ func TestMatchAllFailureEmitsTaskFinished(t *testing.T) {
 	defer mu.Unlock()
 	if len(finished) != 1 || !finished[0].IsFinished || !finished[0].IsFailed {
 		t.Fatalf("expected failed finished task, got %+v", finished)
+	}
+}
+
+func TestAuthorsPagedAndUnpaged(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	if _, err := r.d.Exec(ctx, `INSERT INTO authors(id,name,lastFirst,libraryId,createdAt,updatedAt) VALUES('zero-books','Zero Author','Author, Zero',?,'2024-01-01 00:00:00.000 +00:00','2024-01-01 00:00:00.000 +00:00')`, bookLib); err != nil {
+		t.Fatal(err)
+	}
+
+	type authorEntry struct {
+		ID       string `json:"id"`
+		Name     string `json:"name"`
+		NumBooks int    `json:"numBooks"`
+	}
+	// Unpaged root includes 0-book author.
+	w := r.do("GET", "/api/libraries/"+bookLib+"/authors?sort=name", "", "root")
+	if w.Code != 200 {
+		t.Fatalf("unpaged: %d %s", w.Code, w.Body)
+	}
+	var unpaged struct {
+		Authors []authorEntry `json:"authors"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &unpaged); err != nil {
+		t.Fatal(err)
+	}
+	if len(unpaged.Authors) != 4 {
+		t.Fatalf("unpaged count = %d, want 4", len(unpaged.Authors))
+	}
+
+	// Paged root matches unpaged order across pages, and out-of-range page returns empty non-nil results.
+	var collected []authorEntry
+	for page := 0; page < 2; page++ {
+		pw := r.do("GET", "/api/libraries/"+bookLib+"/authors?sort=name&limit=2&page="+string(rune('0'+page)), "", "root")
+		if pw.Code != 200 {
+			t.Fatalf("page %d: %d %s", page, pw.Code, pw.Body)
+		}
+		var paged struct {
+			Results []authorEntry `json:"results"`
+			Total   int           `json:"total"`
+			Limit   int           `json:"limit"`
+			Page    int           `json:"page"`
+			SortBy  string        `json:"sortBy"`
+		}
+		if err := json.Unmarshal(pw.Body.Bytes(), &paged); err != nil {
+			t.Fatal(err)
+		}
+		if paged.Total != 4 || paged.Limit != 2 || paged.Page != page || paged.SortBy != "name" || len(paged.Results) != 2 {
+			t.Fatalf("page %d: %+v", page, paged)
+		}
+		collected = append(collected, paged.Results...)
+	}
+	if !slices.Equal(collected, unpaged.Authors) {
+		t.Fatalf("paged %+v != unpaged %+v", collected, unpaged.Authors)
+	}
+
+	// Non-admin paged excludes 0-book author; out-of-range page keeps total=3 and results=[].
+	pw := r.do("GET", "/api/libraries/"+bookLib+"/authors?sort=numBooks&desc=1&limit=2&page=5", "", "listener")
+	if pw.Code != 200 {
+		t.Fatalf("listener out-of-range: %d %s", pw.Code, pw.Body)
+	}
+	var emptyPage struct {
+		Results  []authorEntry `json:"results"`
+		Total    int           `json:"total"`
+		SortDesc bool          `json:"sortDesc"`
+	}
+	if err := json.Unmarshal(pw.Body.Bytes(), &emptyPage); err != nil {
+		t.Fatal(err)
+	}
+	if emptyPage.Total != 3 || !emptyPage.SortDesc || emptyPage.Results == nil || len(emptyPage.Results) != 0 {
+		t.Fatalf("emptyPage = %+v", emptyPage)
+	}
+}
+
+func TestNarratorsDedupeAndSort(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+
+	// Fetch existing books in bookLib and assign 0, 1, 2 (dup/empty), and 3+ narrators + natural/case ties.
+	var bookIDs []string
+	if err := r.d.Select(ctx, &bookIDs, `SELECT b.id FROM books b JOIN libraryItems li ON li.mediaId=b.id WHERE li.libraryId=? ORDER BY b.rowid`, bookLib); err != nil {
+		t.Fatal(err)
+	}
+	if len(bookIDs) < 5 {
+		t.Fatalf("expected at least 5 books in fixture, got %d", len(bookIDs))
+	}
+	updates := []struct {
+		id  string
+		val any
+	}{
+		{bookIDs[0], `["Narrator 10"]`},                           // 1 narrator
+		{bookIDs[1], `["Narrator 2", "Narrator 2"]`},              // 2 narrators (duplicate -> count once)
+		{bookIDs[2], `["", "john"]`},                              // 2 narrators (empty + lowercase)
+		{bookIDs[3], `["John", "Narrator 2", "Zed", "John", ""]`}, // 3+ narrators (duplicate + empty)
+		{bookIDs[4], `[]`},                                        // empty array (excluded by SQL filter)
+	}
+	for _, u := range updates {
+		if _, err := r.d.Exec(ctx, `UPDATE books SET narrators=? WHERE id=?`, u.val, u.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	w := r.do("GET", "/api/libraries/"+bookLib+"/narrators", "", "root")
+	if w.Code != 200 {
+		t.Fatalf("narrators: %d %s", w.Code, w.Body)
+	}
+	var got struct {
+		Narrators []struct {
+			ID       string `json:"id"`
+			Name     string `json:"name"`
+			NumBooks int    `json:"numBooks"`
+		} `json:"narrators"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	type wantEntry struct {
+		name string
+		n    int
+	}
+	// NaturalBaseCompare orders "John"/"john" equal -> cmp.Compare breaks tie ("John" < "john");
+	// "Narrator 2" < "Narrator 10" numerically; "Zed" last.
+	want := []wantEntry{
+		{"John", 1},
+		{"john", 1},
+		{"Narrator 2", 2},
+		{"Narrator 10", 1},
+		{"Zed", 1},
+	}
+	if len(got.Narrators) != len(want) {
+		t.Fatalf("got %+v, want %+v", got.Narrators, want)
+	}
+	for i, wEntry := range want {
+		if got.Narrators[i].Name != wEntry.name || got.Narrators[i].NumBooks != wEntry.n {
+			t.Fatalf("idx %d: got %+v, want %+v (all=%+v)", i, got.Narrators[i], wEntry, got.Narrators)
+		}
+	}
+}
+
+func TestCountJSONArray(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []byte
+		want int
+	}{
+		{"nil", nil, 0},
+		{"empty", []byte(""), 0},
+		{"spaces", []byte(" \t\r\n "), 0},
+		{"empty_array", []byte("[]"), 0},
+		{"empty_array_ws", []byte(" [ \n\t\r ] "), 0},
+		{"object", []byte(`{"a":1}`), 0},
+		{"string", []byte(`"[1,2]"`), 0},
+		{"number", []byte("123"), 0},
+		{"bool", []byte("true"), 0},
+		{"null", []byte("null"), 0},
+		{"one_scalar", []byte("[1]"), 1},
+		{"scalars", []byte(` [ 1 , "a" , true , false , null ] `), 5},
+		{"nested", []byte(`[{"a":1,"b":[2,3]},{"c":{"d":[4]},"e":"x,y[z]"}]`), 2},
+		{"escapes", []byte(`["a\"b","c\\","d\\\"e","f\\\\\"g"]`), 4},
+		{"audiofiles_sample", []byte(`[{"index":1,"ino":"1","metadata":{"filename":"01 \"Intro\"\\a.mp3"},"chapters":[{"id":0,"start":0,"end":10}]},{"index":2,"ino":"2"}]`), 2},
+		{"truncated_open", []byte("["), 0},
+		{"truncated_elem", []byte("[1"), 0},
+		{"truncated_obj", []byte(`[{"a":1}`), 0},
+		{"unterminated_str", []byte(`["abc`), 0},
+		{"trailing_backslash", []byte(`["abc\`), 0},
+		{"trailing_comma", []byte("[1,]"), 0},
+		{"leading_comma", []byte("[,]"), 0},
+		{"double_comma", []byte("[1,,2]"), 0},
+		{"missing_comma_num", []byte("[1 2]"), 0},
+		{"missing_comma_str", []byte(`["a" "b"]`), 0},
+		{"missing_comma_obj", []byte("[{} {}]"), 0},
+		{"mismatch_obj_close", []byte("[{]"), 0},
+		{"mismatch_nested", []byte("[[}]"), 0},
+		{"stray_brace", []byte("[}]"), 0},
+		{"trailing_garbage_empty", []byte("[] x"), 0},
+		{"trailing_garbage", []byte("[1] 2"), 0},
+		{"trailing_comma_outside", []byte("[1],"), 0},
+		{"top_colon", []byte("[:]"), 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := countJSONArray(tc.in); got != tc.want {
+				t.Fatalf("countJSONArray(%q) = %d, want %d", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	sample := []byte(`[{"index":1,"metadata":{"filename":"01 \"Intro\"\\a.mp3"},"chapters":[{"id":0}]},{"index":2}]`)
+	if allocs := testing.AllocsPerRun(100, func() {
+		if countJSONArray(sample) != 2 {
+			t.Fatal("unexpected count")
+		}
+	}); allocs != 0 {
+		t.Fatalf("countJSONArray allocs = %v, want 0", allocs)
+	}
+}
+
+func TestBookStatsChunkedAndEmpty(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+
+	// Create an empty book library first and verify empty stats shape.
+	w := r.do("POST", "/api/libraries", `{"name":"Empty","folders":[]}`, "root")
+	if w.Code != 200 {
+		t.Fatalf("create empty lib: %d %s", w.Code, w.Body)
+	}
+	var emptyLib struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &emptyLib); err != nil {
+		t.Fatal(err)
+	}
+	ew := r.do("GET", "/api/libraries/"+emptyLib.ID+"/stats", "", "root")
+	if ew.Code != 200 {
+		t.Fatalf("empty stats: %d %s", ew.Code, ew.Body)
+	}
+	var emptyStats BookStats
+	if err := json.Unmarshal(ew.Body.Bytes(), &emptyStats); err != nil {
+		t.Fatal(err)
+	}
+	if emptyStats.TotalItems != 0 || emptyStats.NumAudioTracks != 0 ||
+		emptyStats.GenresWithCount == nil || emptyStats.LongestItems == nil ||
+		emptyStats.LargestItems == nil || emptyStats.AuthorsWithCount == nil {
+		t.Fatalf("unexpected empty stats: %+v", emptyStats)
+	}
+
+	// Populate >2 chunks (520 books) into the empty library inside a single transaction.
+	const totalBooks = 520
+	stamp := db.Now()
+	var wantTracks, wantSize int64
+	var wantDuration float64
+	if err := r.d.Tx(ctx, func(txCtx context.Context) error {
+		for i := 0; i < totalBooks; i++ {
+			bookID := fmt.Sprintf("bulk-book-%04d", i)
+			itemID := fmt.Sprintf("bulk-item-%04d", i)
+			size := int64(1000 + i*10)
+			dur := float64(60 + i)
+			var audioFiles any
+			var genres any
+			switch i % 4 {
+			case 0:
+				audioFiles = nil
+				genres = `["Sci-Fi"]`
+			case 1:
+				audioFiles = `[]`
+				genres = `["Sci-Fi","Fantasy"]`
+			case 2:
+				audioFiles = `[{"index":1,"metadata":{"filename":"a\"b\\c.mp3"}}]`
+				wantTracks += 1
+				genres = `[]`
+			case 3:
+				audioFiles = `[{"index":1,"chapters":[{"id":1}]},{"index":2},{"index":3}]`
+				wantTracks += 3
+				genres = nil
+			}
+			wantSize += size
+			wantDuration += dur
+			if _, err := r.d.Exec(txCtx, `INSERT INTO books(id,title,duration,audioFiles,genres,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?)`,
+				bookID, fmt.Sprintf("Book %04d", i), dur, audioFiles, genres, stamp, stamp); err != nil {
+				return err
+			}
+			if _, err := r.d.Exec(txCtx, `INSERT INTO libraryItems(id,path,relPath,mediaId,mediaType,isFile,isMissing,isInvalid,size,libraryFiles,extraData,libraryId,createdAt,updatedAt) VALUES(?,?,?,?,'book',0,0,0,?,'[]','{}',?,?,?)`,
+				itemID, "/bulk/"+bookID, bookID, bookID, size, emptyLib.ID, stamp, stamp); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sw := r.do("GET", "/api/libraries/"+emptyLib.ID+"/stats", "", "root")
+	if sw.Code != 200 {
+		t.Fatalf("bulk stats: %d %s", sw.Code, sw.Body)
+	}
+	var got BookStats
+	if err := json.Unmarshal(sw.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalItems != totalBooks {
+		t.Fatalf("TotalItems = %d, want %d", got.TotalItems, totalBooks)
+	}
+	if got.NumAudioTracks != wantTracks {
+		t.Fatalf("NumAudioTracks = %d, want %d", got.NumAudioTracks, wantTracks)
+	}
+	if got.TotalSize != wantSize {
+		t.Fatalf("TotalSize = %d, want %d", got.TotalSize, wantSize)
+	}
+	if got.TotalDuration != wantDuration {
+		t.Fatalf("TotalDuration = %v, want %v", got.TotalDuration, wantDuration)
+	}
+	if got.TotalGenres != 2 || len(got.GenresWithCount) != 2 ||
+		got.GenresWithCount[0] != (genreCount{Genre: "Sci-Fi", Count: 260}) ||
+		got.GenresWithCount[1] != (genreCount{Genre: "Fantasy", Count: 130}) {
+		t.Fatalf("GenresWithCount = %+v", got.GenresWithCount)
+	}
+	if len(got.LongestItems) != 10 || got.LongestItems[0].ID != "bulk-item-0519" || got.LongestItems[9].ID != "bulk-item-0510" {
+		t.Fatalf("LongestItems = %+v", got.LongestItems)
+	}
+	if len(got.LargestItems) != 10 || got.LargestItems[0].ID != "bulk-item-0519" || got.LargestItems[9].ID != "bulk-item-0510" {
+		t.Fatalf("LargestItems = %+v", got.LargestItems)
 	}
 }

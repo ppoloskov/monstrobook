@@ -1,9 +1,12 @@
 package library
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 
 	"monstrobook/internal/db"
 	"monstrobook/internal/httpx"
@@ -92,37 +95,284 @@ func (h *Handler) compactStatsOf(ctx context.Context, id, mediaType string) (Com
 // statsOf is the aggregate payload of a library of the given media type
 // (libraryItemsBookFilters.getBookLibraryStats and the podcast counterpart).
 func (h *Handler) statsOf(ctx context.Context, id, mediaType string) (any, error) {
+	if mediaType == "book" {
+		return h.bookStatsOf(ctx, id)
+	}
 	total, err := h.compactStatsOf(ctx, id, mediaType)
 	if err != nil {
 		return nil, err
 	}
-	var table, durationExpr string
-	switch mediaType {
-	case "book":
-		table, durationExpr = "books", "m.duration"
-	case "podcast":
-		table, durationExpr = "podcasts", "(SELECT SUM(json_extract(pe.audioFile,'$.duration')) FROM podcastEpisodes pe WHERE pe.podcastId=m.id)"
-	}
+	const durationExpr = "(SELECT SUM(json_extract(pe.audioFile,'$.duration')) FROM podcastEpisodes pe WHERE pe.podcastId=m.id)"
 	stats := Stats{TotalItems: total.TotalItems, TotalSize: total.TotalSize, TotalDuration: total.TotalDuration, NumAudioTracks: total.NumAudioFiles}
-	// table and durationExpr are constants chosen above.
-	if stats.GenresWithCount, err = selectAll[genreCount](ctx, h.db, `SELECT j.value AS genre, COUNT(*) AS count FROM `+table+` m JOIN libraryItems li ON li.mediaId=m.id, json_each(m.genres) j WHERE li.libraryId = ? AND json_valid(m.genres) GROUP BY j.value ORDER BY count DESC`, id); err != nil {
+	if stats.GenresWithCount, err = selectAll[genreCount](ctx, h.db, `SELECT j.value AS genre, COUNT(*) AS count FROM podcasts m JOIN libraryItems li ON li.mediaId=m.id, json_each(m.genres) j WHERE li.libraryId = ? AND json_valid(m.genres) GROUP BY j.value ORDER BY count DESC`, id); err != nil {
 		return nil, err
 	}
 	stats.TotalGenres = len(stats.GenresWithCount)
-	if stats.LongestItems, err = selectAll[longestItem](ctx, h.db, `SELECT li.id AS id, m.title AS title, `+durationExpr+` AS duration FROM `+table+` m JOIN libraryItems li ON li.mediaId=m.id WHERE li.libraryId = ? ORDER BY duration DESC LIMIT 10`, id); err != nil {
+	if stats.LongestItems, err = selectAll[longestItem](ctx, h.db, `SELECT li.id AS id, m.title AS title, `+durationExpr+` AS duration FROM podcasts m JOIN libraryItems li ON li.mediaId=m.id WHERE li.libraryId = ? ORDER BY duration DESC LIMIT 10`, id); err != nil {
 		return nil, err
 	}
-	if stats.LargestItems, err = selectAll[largestItem](ctx, h.db, `SELECT li.id AS id, m.title AS title, li.size AS size FROM libraryItems li JOIN `+table+` m ON m.id=li.mediaId WHERE li.libraryId = ? ORDER BY li.size DESC LIMIT 10`, id); err != nil {
+	if stats.LargestItems, err = selectAll[largestItem](ctx, h.db, `SELECT li.id AS id, m.title AS title, li.size AS size FROM libraryItems li JOIN podcasts m ON m.id=li.mediaId WHERE li.libraryId = ? ORDER BY li.size DESC LIMIT 10`, id); err != nil {
 		return nil, err
 	}
-	if mediaType == "podcast" {
-		return stats, nil
+	return stats, nil
+}
+
+const bookStatsChunkSize = 250
+
+type bookStatsRow struct {
+	ID         string   `db:"id"`
+	Title      *string  `db:"title"`
+	Size       *int64   `db:"size"`
+	Duration   *float64 `db:"duration"`
+	AudioFiles []byte   `db:"audioFiles"`
+	Genres     *string  `db:"genres"`
+}
+
+// bookStatsOf computes BookStats in a chunked scan over the library's books so
+// large libraries do not walk books' JSON overflow pages four separate times or
+// hold all audioFiles JSON blobs in memory at once.
+func (h *Handler) bookStatsOf(ctx context.Context, id string) (BookStats, error) {
+	var (
+		stats       = Stats{GenresWithCount: []genreCount{}}
+		genreCounts = map[string]int64{}
+		longest     []longestItem
+		largest     []largestItem
+		books       BookStats
+	)
+
+	err := h.db.Tx(ctx, func(ctx context.Context) error {
+		rowids, err := selectAll[int64](ctx, h.db, `SELECT li.rowid FROM libraryItems li WHERE li.libraryId = ?`, id)
+		if err != nil {
+			return err
+		}
+		slices.Sort(rowids)
+
+		longest = make([]longestItem, 0, len(rowids))
+		largest = make([]largestItem, 0, len(rowids))
+
+		for chunk := range slices.Chunk(rowids, bookStatsChunkSize) {
+			var rows []bookStatsRow
+			if err := h.db.Select(ctx, &rows, `SELECT li.id AS id, b.title AS title, li.size AS size, b.duration AS duration,
+				b.audioFiles AS audioFiles, b.genres AS genres
+				FROM libraryItems li JOIN books b ON b.id = li.mediaId
+				WHERE li.rowid IN (?) ORDER BY li.rowid`, chunk); err != nil {
+				return err
+			}
+			stats.TotalItems += int64(len(rows))
+			for _, r := range rows {
+				stats.TotalSize += db.Val(r.Size)
+				stats.TotalDuration += db.Val(r.Duration)
+				stats.NumAudioTracks += int64(countJSONArray(r.AudioFiles))
+				longest = append(longest, longestItem{ID: r.ID, Title: r.Title, Duration: r.Duration})
+				largest = append(largest, largestItem{ID: r.ID, Title: r.Title, Size: r.Size})
+				addBookGenres(genreCounts, r.Genres)
+			}
+		}
+
+		if err := h.db.Get(ctx, &books.TotalAuthors, `SELECT COUNT(*) FROM authors WHERE libraryId = ?`, id); err != nil {
+			return err
+		}
+		// authorFilters.getAuthorsWithCount: grouped by author, so ties keep group order.
+		books.AuthorsWithCount, err = selectAll[authorCount](ctx, h.db, `SELECT ba.authorId AS id, a.name AS name, COUNT(ba.authorId) AS count FROM bookAuthors ba INNER JOIN authors a ON a.id=ba.authorId AND a.libraryId = ? GROUP BY ba.authorId, a.id ORDER BY count DESC LIMIT 10`, id)
+		return err
+	})
+	if err != nil {
+		return BookStats{}, err
 	}
-	books := BookStats{Stats: stats}
-	if err = h.db.Get(ctx, &books.TotalAuthors, `SELECT COUNT(*) FROM authors WHERE libraryId = ?`, id); err != nil {
-		return nil, err
+
+	for g, c := range genreCounts {
+		stats.GenresWithCount = append(stats.GenresWithCount, genreCount{Genre: g, Count: c})
 	}
-	// authorFilters.getAuthorsWithCount: grouped by author, so ties keep group order.
-	books.AuthorsWithCount, err = selectAll[authorCount](ctx, h.db, `SELECT ba.authorId AS id, a.name AS name, COUNT(ba.authorId) AS count FROM bookAuthors ba INNER JOIN authors a ON a.id=ba.authorId AND a.libraryId = ? GROUP BY ba.authorId, a.id ORDER BY count DESC LIMIT 10`, id)
-	return books, err
+	slices.SortFunc(stats.GenresWithCount, func(a, b genreCount) int {
+		if c := cmp.Compare(b.Count, a.Count); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Genre, b.Genre)
+	})
+	stats.TotalGenres = len(stats.GenresWithCount)
+
+	slices.SortStableFunc(longest, func(a, b longestItem) int {
+		switch {
+		case a.Duration == nil && b.Duration == nil:
+			return 0
+		case a.Duration == nil:
+			return 1
+		case b.Duration == nil:
+			return -1
+		default:
+			return cmp.Compare(*b.Duration, *a.Duration)
+		}
+	})
+	if len(longest) > 10 {
+		longest = longest[:10]
+	}
+	stats.LongestItems = longest
+
+	slices.SortStableFunc(largest, func(a, b largestItem) int {
+		switch {
+		case a.Size == nil && b.Size == nil:
+			return 0
+		case a.Size == nil:
+			return 1
+		case b.Size == nil:
+			return -1
+		default:
+			return cmp.Compare(*b.Size, *a.Size)
+		}
+	})
+	if len(largest) > 10 {
+		largest = largest[:10]
+	}
+	stats.LargestItems = largest
+
+	books.Stats = stats
+	return books, nil
+}
+
+func addBookGenres(counts map[string]int64, genres *string) {
+	if genres == nil || *genres == "" {
+		return
+	}
+	b := []byte(*genres)
+	var gs []string
+	if err := json.Unmarshal(b, &gs); err == nil {
+		for _, g := range gs {
+			counts[g]++
+		}
+		return
+	}
+	var raw []any
+	if err := json.Unmarshal(b, &raw); err == nil {
+		for _, v := range raw {
+			if v != nil {
+				counts[fmt.Sprint(v)]++
+			}
+		}
+	}
+}
+
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// countJSONArray counts top-level elements of a JSON array without allocating.
+// Returns 0 for nil, empty, non-array, empty array, or malformed JSON.
+func countJSONArray(raw []byte) int {
+	n := len(raw)
+	i := 0
+	for i < n && isJSONSpace(raw[i]) {
+		i++
+	}
+	if i >= n || raw[i] != '[' {
+		return 0
+	}
+	i++
+	for i < n && isJSONSpace(raw[i]) {
+		i++
+	}
+	if i >= n || raw[i] == ']' {
+		return 0
+	}
+
+	depth := 1
+	var stack uint64 // bit (depth-1): 1 for '{', 0 for '['
+	count := 0
+	expectElem := true
+
+	for i < n {
+		c := raw[i]
+		switch {
+		case isJSONSpace(c):
+			i++
+		case c == '"':
+			if depth == 1 {
+				if !expectElem {
+					return 0
+				}
+				count++
+				expectElem = false
+			}
+			i++
+			for i < n {
+				if raw[i] == '\\' {
+					i += 2
+					continue
+				}
+				if raw[i] == '"' {
+					break
+				}
+				i++
+			}
+			if i >= n {
+				return 0
+			}
+			i++
+		case c == '{' || c == '[':
+			if depth == 1 {
+				if !expectElem {
+					return 0
+				}
+				count++
+				expectElem = false
+			}
+			if depth < 64 {
+				if c == '{' {
+					stack |= 1 << depth
+				} else {
+					stack &^= 1 << depth
+				}
+			}
+			depth++
+			i++
+		case c == '}':
+			if depth <= 1 || (depth <= 64 && stack&(1<<(depth-1)) == 0) {
+				return 0
+			}
+			depth--
+			i++
+		case c == ']':
+			if depth <= 64 && stack&(1<<(depth-1)) != 0 {
+				return 0
+			}
+			depth--
+			i++
+			if depth == 0 {
+				if expectElem {
+					return 0
+				}
+				for i < n && isJSONSpace(raw[i]) {
+					i++
+				}
+				if i != n {
+					return 0
+				}
+				return count
+			}
+		case c == ',':
+			if depth == 1 {
+				if expectElem {
+					return 0
+				}
+				expectElem = true
+			}
+			i++
+		case c == ':':
+			if depth == 1 {
+				return 0
+			}
+			i++
+		default:
+			if depth == 1 {
+				if !expectElem {
+					return 0
+				}
+				count++
+				expectElem = false
+			}
+			for i < n && !isJSONSpace(raw[i]) && raw[i] != ',' && raw[i] != ']' && raw[i] != '}' && raw[i] != '[' && raw[i] != '{' && raw[i] != '"' && raw[i] != ':' {
+				i++
+			}
+		}
+	}
+	return 0
 }

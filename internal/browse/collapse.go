@@ -57,16 +57,17 @@ type seriesBookRow struct {
 // without a sequence last.
 func (h *Handler) collapseSeries(ctx context.Context, s library.Scope, filter, filterClause string, filterArgs []any, permClause string, permArgs []any) (collapsedSeries, error) {
 	group, raw, _ := strings.Cut(filter, ".")
-	where, args := filterClause+permClause, append(append([]any{s.Library.ID}, filterArgs...), permArgs...)
+	where, args := filterClause+permClause, append(append([]any{s.Library.ID, s.Library.ID}, filterArgs...), permArgs...)
 	if value := decodeValue(raw); group == "progress" || (group == "missing" && value == "authors") {
-		where, args = filterClause, append([]any{s.Library.ID}, filterArgs...)
+		where, args = filterClause, append([]any{s.Library.ID, s.Library.ID}, filterArgs...)
 	}
 	var rows []seriesBookRow
 	err := h.db.Select(ctx, &rows, `SELECT s.id AS seriesId, s.name AS name, s.nameIgnorePrefix AS nameIgnorePrefix,
-		(SELECT count(*) FROM bookSeries bs2 WHERE bs2.seriesId = s.id) AS numBooks, b.id AS bookId, bs.id AS linkId,
+		sc.numBooks AS numBooks, b.id AS bookId, bs.id AS linkId,
 		bs.createdAt AS linkCreatedAt, bs.sequence AS sequence, li.id AS itemId
 		FROM series s JOIN bookSeries bs ON bs.seriesId = s.id JOIN books b ON b.id = bs.bookId
 		JOIN libraryItems li ON li.mediaId = b.id AND li.mediaType = 'book' AND li.libraryId = ?
+		JOIN (SELECT bs2.seriesId, COUNT(*) AS numBooks FROM bookSeries bs2 JOIN series s2 ON s2.id=bs2.seriesId WHERE s2.libraryId=? GROUP BY bs2.seriesId) sc ON sc.seriesId = s.id
 		WHERE 1=1`+where+` ORDER BY CAST(bs.sequence AS FLOAT) ASC NULLS LAST, bs.rowid`, args...)
 	if err != nil {
 		return collapsedSeries{}, err

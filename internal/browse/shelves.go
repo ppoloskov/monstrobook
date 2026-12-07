@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"time"
@@ -37,17 +38,23 @@ type seriesShelfEntry struct {
 	Books   []item.Minified `json:"books"`
 }
 
+type progressBatch struct {
+	rows  []item.Minified
+	total int
+}
+
 // shelfEnv is what every shelf of one request shares.
 type shelfEnv struct {
-	h        *Handler
-	ctx      context.Context
-	s        library.Scope
-	limit    int
-	perm     string // the user's permission clause on the media alias, with its arguments
-	permArgs []any
-	since    db.Time // the cutoff of "recently added"
-	prefixes []string
-	extras   itemExtras
+	h             *Handler
+	ctx           context.Context
+	s             library.Scope
+	limit         int
+	perm          string // the user's permission clause on the media alias, with its arguments
+	permArgs      []any
+	since         db.Time // the cutoff of "recently added"
+	prefixes      []string
+	extras        itemExtras
+	progressCache map[string]progressBatch
 }
 
 type shelfDef struct {
@@ -128,7 +135,7 @@ func (e *shelfEnv) load(ids []string, opt item.Options) ([]item.Item, error) {
 
 // items loads and renders ids as minified rows with the includes in want.
 func (e *shelfEnv) items(ids []string, want itemExtras) ([]item.Item, []item.Minified, error) {
-	loaded, err := e.load(ids, item.Options{})
+	loaded, err := e.load(ids, item.Options{Minified: true})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -146,17 +153,32 @@ func (e *shelfEnv) itemShelf(want itemExtras, query string, args ...any) (any, i
 	return rows, len(rows), total, err
 }
 
+func (e *shelfEnv) progressRows(where string) ([]item.Minified, int, error) {
+	if cached, ok := e.progressCache[where]; ok {
+		return cached.rows, cached.total, nil
+	}
+	ids, total, err := e.pick(`SELECT li.id FROM libraryItems li JOIN books b ON b.id=li.mediaId JOIN mediaProgresses mp ON mp.mediaItemId=b.id
+		WHERE li.libraryId=? AND li.mediaType='book' AND mp.userId=? AND (`+where+`)`+e.perm+` ORDER BY mp.updatedAt DESC, mp.rowid`, e.s.Library.ID, e.s.User.ID)
+	if err != nil {
+		return nil, 0, err
+	}
+	_, rows, err := e.items(ids, e.extras)
+	if err != nil {
+		return nil, 0, err
+	}
+	if e.progressCache == nil {
+		e.progressCache = make(map[string]progressBatch, 2)
+	}
+	e.progressCache[where] = progressBatch{rows: rows, total: total}
+	return rows, total, nil
+}
+
 // progressShelf is a shelf of the user's books that match where, newest progress
 // first. Books with audio and ebooks without audio (reading) are separate
 // shelves of the same query, so the limit applies before the split.
 func progressShelf(where string, reading bool) func(*shelfEnv) (any, int, int, error) {
 	return func(e *shelfEnv) (any, int, int, error) {
-		ids, total, err := e.pick(`SELECT li.id FROM libraryItems li JOIN books b ON b.id=li.mediaId JOIN mediaProgresses mp ON mp.mediaItemId=b.id
-			WHERE li.libraryId=? AND li.mediaType='book' AND mp.userId=? AND (`+where+`)`+e.perm+` ORDER BY mp.updatedAt DESC, mp.rowid`, e.s.Library.ID, e.s.User.ID)
-		if err != nil {
-			return nil, 0, 0, err
-		}
-		_, rows, err := e.items(ids, e.extras)
+		rows, total, err := e.progressRows(where)
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -190,33 +212,52 @@ func (e *shelfEnv) continueSeries() (any, int, int, error) {
 	if extra := user.ExtraData.V; extra != nil {
 		hidden = extra.SeriesHideFromContinueListening
 	}
-	where, args := ` FROM series s WHERE s.libraryId = ?`, []any{e.s.Library.ID}
+	// Single-pass aggregation driven from series -> bookSeries -> mediaProgresses
+	// so SQLite walks each series's books once instead of scanning mediaProgresses
+	// per series in correlated subqueries.
+	cteWhere, args := ` WHERE s.libraryId = ?`, []any{user.ID, e.s.Library.ID}
 	if len(hidden) > 0 {
-		where, args = where+` AND s.id NOT IN (?)`, append(args, hidden)
+		cteWhere, args = cteWhere+` AND s.id NOT IN (?)`, append(args, hidden)
 	}
-	where += ` AND (SELECT count(*) FROM mediaProgresses mp, bookSeries bs WHERE bs.seriesId = s.id AND mp.mediaItemId = bs.bookId AND mp.userId = ? AND mp.isFinished = 1) >= 1`
-	args = append(args, user.ID)
-	unfinished := `(SELECT count(*) FROM bookSeries bs LEFT OUTER JOIN mediaProgresses mp ON mp.mediaItemId = bs.bookId AND mp.userId = ? WHERE bs.seriesId = s.id AND (mp.isFinished = 0 OR mp.isFinished IS NULL)`
-	args = append(args, user.ID)
+	query := `WITH series_agg AS (
+		SELECT
+			s.id AS id,
+			s.name AS name,
+			SUM(CASE WHEN mp.isFinished = 1 THEN 1 ELSE 0 END) AS finished_cnt,
+			SUM(CASE WHEN mp.isFinished = 0 AND mp.currentTime > 0 THEN 1 ELSE 0 END) AS in_progress_cnt,
+			SUM(CASE WHEN mp.isFinished IS NULL OR mp.isFinished = 0 THEN 1 ELSE 0 END) AS unfinished_cnt,
+			CAST(MAX(CASE WHEN mp.isFinished = 1 THEN bs.sequence END) AS FLOAT) AS max_fin_seq,
+			MAX(mp.updatedAt) AS last_updated
+		FROM series s
+		CROSS JOIN bookSeries bs ON bs.seriesId = s.id
+		LEFT OUTER JOIN mediaProgresses mp ON mp.mediaItemId = bs.bookId AND mp.userId = ?` + cteWhere + `
+		GROUP BY s.id
+		HAVING finished_cnt >= 1 AND in_progress_cnt = 0 AND unfinished_cnt >= 1
+	)
+	SELECT sa.id, sa.name FROM series_agg sa`
 	if later {
-		unfinished += ` AND CAST(bs.sequence as FLOAT) > ` + maxFinishedSequence("s.id")
+		query += ` WHERE EXISTS (
+			SELECT 1 FROM bookSeries bs
+			LEFT OUTER JOIN mediaProgresses mp ON mp.mediaItemId = bs.bookId AND mp.userId = ?
+			WHERE bs.seriesId = sa.id AND (mp.isFinished IS NULL OR mp.isFinished = 0)
+				AND CAST(bs.sequence AS FLOAT) > sa.max_fin_seq
+		)`
 		args = append(args, user.ID)
 	}
-	where += ` AND ` + unfinished + `) >= 1 AND (SELECT count(*) FROM mediaProgresses mp, bookSeries bs WHERE mp.mediaItemId = bs.bookId AND mp.userId = ? AND bs.seriesId = s.id AND mp.isFinished = 0 AND mp.currentTime > 0) = 0`
-	args = append(args, user.ID)
-	var total int
-	if err := e.h.db.Get(e.ctx, &total, `SELECT count(*)`+where, args...); err != nil {
-		return nil, 0, 0, err
-	}
-	var series []struct {
+	query += ` ORDER BY sa.last_updated DESC`
+
+	var allSeries []struct {
 		ID   string  `db:"id"`
 		Name *string `db:"name"`
 	}
-	err := e.h.db.Select(e.ctx, &series, `SELECT s.id, s.name`+where+` ORDER BY (SELECT max(mp.updatedAt) FROM bookSeries bs, mediaProgresses mp WHERE mp.mediaItemId = bs.bookId AND mp.userId = ? AND bs.seriesId = s.id) DESC LIMIT ?`,
-		append(args, user.ID, e.limit)...)
-	if err != nil || len(series) == 0 {
-		return nil, 0, total, err
+	if err := e.h.db.Select(e.ctx, &allSeries, query, args...); err != nil {
+		return nil, 0, 0, err
 	}
+	total := len(allSeries)
+	if total == 0 {
+		return nil, 0, 0, nil
+	}
+	series := allSeries[:min(total, e.limit)]
 	seriesIDs := make([]string, len(series))
 	for i, s := range series {
 		seriesIDs[i] = s.ID
@@ -228,7 +269,7 @@ func (e *shelfEnv) continueSeries() (any, int, int, error) {
 		candidateWhere, candidateArgs = ` AND CAST(bs.sequence AS FLOAT) > `+maxFinishedSequence("bs.seriesId"), append(candidateArgs, user.ID)
 	}
 	var candidates []seriesBook
-	err = e.h.db.Select(e.ctx, &candidates, `SELECT bs.seriesId AS seriesId, li.id AS itemId, b.id AS bookId, bs.sequence AS sequence
+	err := e.h.db.Select(e.ctx, &candidates, `SELECT bs.seriesId AS seriesId, li.id AS itemId, b.id AS bookId, bs.sequence AS sequence
 		FROM bookSeries bs JOIN books b ON b.id = bs.bookId JOIN libraryItems li ON li.mediaId = b.id AND li.mediaType = 'book'
 		LEFT OUTER JOIN mediaProgresses mp ON mp.mediaItemId = b.id AND mp.userId = ?
 		WHERE bs.seriesId IN (?) AND (mp.isFinished IS NULL OR mp.isFinished = 0)`+candidateWhere+e.perm+` ORDER BY CAST(bs.sequence AS FLOAT) ASC NULLS LAST, bs.rowid`,
@@ -293,7 +334,7 @@ func (e *shelfEnv) recentSeries() (any, int, int, error) {
 	for i, b := range linked {
 		itemIDs[i] = b.ItemID
 	}
-	loaded, err := e.load(slices.Compact(slices.Sorted(slices.Values(itemIDs))), item.Options{})
+	loaded, err := e.load(slices.Compact(slices.Sorted(slices.Values(itemIDs))), item.Options{Minified: true})
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -321,7 +362,14 @@ func (e *shelfEnv) recentSeries() (any, int, int, error) {
 // not-started series. Only feeds are attached.
 func (e *shelfEnv) discover() (any, int, int, error) {
 	var seriesIDs []string
-	err := e.h.db.Select(e.ctx, &seriesIDs, `SELECT s.id FROM series s WHERE s.libraryId = ? AND (SELECT count(*) FROM bookSeries bs LEFT OUTER JOIN mediaProgresses mp ON mp.mediaItemId = bs.bookId WHERE bs.seriesId = s.id AND mp.userId = ? AND (mp.isFinished = 1 OR mp.currentTime > 0)) = 0 ORDER BY RANDOM() LIMIT ?`, e.s.Library.ID, e.s.User.ID, e.limit)
+	// CROSS JOIN drives from bookSeries(seriesId) into mediaProgresses(userId, mediaItemId)
+	// so NOT EXISTS short-circuits per series without scanning all user progress rows.
+	err := e.h.db.Select(e.ctx, &seriesIDs, `SELECT s.id FROM series s WHERE s.libraryId = ?
+		AND NOT EXISTS (
+			SELECT 1 FROM bookSeries bs
+			CROSS JOIN mediaProgresses mp ON mp.mediaItemId = bs.bookId AND mp.userId = ?
+			WHERE bs.seriesId = s.id AND (mp.isFinished = 1 OR mp.currentTime > 0)
+		) ORDER BY RANDOM() LIMIT ?`, e.s.Library.ID, e.s.User.ID, e.limit)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -340,24 +388,29 @@ func (e *shelfEnv) discover() (any, int, int, error) {
 			}
 		}
 	}
-	seriesClause := `(SELECT COUNT(*) FROM bookSeries bs WHERE bs.bookId = b.id) = 0`
+	seriesClause := `NOT EXISTS (SELECT 1 FROM bookSeries bs WHERE bs.bookId = b.id)`
 	args := []any{e.s.Library.ID, e.s.User.ID}
 	if len(firstBooks) > 0 {
 		seriesClause, args = `(`+seriesClause+` OR b.id IN (?))`, append(args, firstBooks)
 	}
 	from := ` FROM books b JOIN libraryItems li ON li.mediaId = b.id AND li.mediaType = 'book' AND li.libraryId = ?
-		LEFT OUTER JOIN mediaProgresses mp ON mp.mediaItemId = b.id AND mp.userId = ?
-		WHERE (mp.isFinished IS NULL OR mp.isFinished = 0) AND (mp.currentTime IS NULL OR mp.currentTime = 0) AND ` + seriesClause + e.perm
+		WHERE NOT EXISTS (SELECT 1 FROM mediaProgresses mp WHERE mp.mediaItemId = b.id AND mp.userId = ? AND (mp.isFinished = 1 OR mp.currentTime > 0))
+		AND ` + seriesClause + e.perm
 	args = append(args, e.permArgs...)
-	var total int
-	if err := e.h.db.Get(e.ctx, &total, `SELECT count(DISTINCT b.id)`+from, args...); err != nil {
+	var allIDs []string
+	if err := e.h.db.Select(e.ctx, &allIDs, `SELECT li.id`+from, args...); err != nil {
 		return nil, 0, 0, err
 	}
-	var ids []string
-	if err := e.h.db.Select(e.ctx, &ids, `SELECT li.id`+from+` GROUP BY b.id ORDER BY RANDOM() LIMIT ?`, append(args, e.limit)...); err != nil {
-		return nil, 0, 0, err
+	total := len(allIDs)
+	n := min(total, e.limit)
+	if n <= 0 {
+		return nil, 0, total, nil
 	}
-	_, rows, err := e.items(ids, itemExtras{rssFeed: e.extras.rssFeed})
+	for i := range n {
+		j := i + rand.IntN(total-i)
+		allIDs[i], allIDs[j] = allIDs[j], allIDs[i]
+	}
+	_, rows, err := e.items(allIDs[:n], itemExtras{rssFeed: e.extras.rssFeed})
 	return rows, len(rows), total, err
 }
 

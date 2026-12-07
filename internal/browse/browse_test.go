@@ -840,3 +840,82 @@ func TestUnsortedItemsMatchUpstreamScanOrder(t *testing.T) {
 		t.Errorf("author filter unsorted = %v, want [li-second li-first]", ids)
 	}
 }
+
+func TestCollapseSeriesFilteredKeepsTotalNumBooks(t *testing.T) {
+	r, root := newRig(t), users()["root"]
+	var page struct {
+		Results []struct {
+			ID              string `json:"id"`
+			CollapsedSeries *struct {
+				ID             string   `json:"id"`
+				NumBooks       int      `json:"numBooks"`
+				LibraryItemIDs []string `json:"libraryItemIds"`
+			} `json:"collapsedSeries"`
+		} `json:"results"`
+		Total int `json:"total"`
+	}
+	// l1 fiction books: b1 (s1, 2 total books), b3 (s2, 3 total books), b6 (no series).
+	r.get(root, "/api/libraries/l1/items?collapseseries=1&sort=addedAt&filter=genres."+b64("fiction"), &page)
+	if page.Total != 3 || len(page.Results) != 3 {
+		t.Fatalf("total=%d len=%d, want 3", page.Total, len(page.Results))
+	}
+	want := map[string]struct {
+		series string
+		total  int
+		items  []string
+	}{
+		"i1": {"s1", 2, []string{"i1"}},
+		"i3": {"s2", 3, []string{"i3"}},
+	}
+	for _, res := range page.Results {
+		w, ok := want[res.ID]
+		if !ok {
+			if res.CollapsedSeries != nil {
+				t.Errorf("%s unexpected collapsedSeries %+v", res.ID, res.CollapsedSeries)
+			}
+			continue
+		}
+		if res.CollapsedSeries == nil || res.CollapsedSeries.ID != w.series || res.CollapsedSeries.NumBooks != w.total || !slices.Equal(res.CollapsedSeries.LibraryItemIDs, w.items) {
+			t.Errorf("%s collapsedSeries = %+v, want series=%s numBooks=%d items=%v", res.ID, res.CollapsedSeries, w.series, w.total, w.items)
+		}
+	}
+}
+
+func TestDiscoverReturnsDistinctRandomSubsetAndTotal(t *testing.T) {
+	r, admin := newRig(t), users()["admin"]
+	type shelf struct {
+		ID       string `json:"id"`
+		Total    int    `json:"total"`
+		Entities []struct {
+			ID string `json:"id"`
+		} `json:"entities"`
+	}
+	findDiscover := func(limit int) shelf {
+		var shelves []shelf
+		r.get(admin, fmt.Sprintf("/api/libraries/l3/personalized?limit=%d", limit), &shelves)
+		for _, s := range shelves {
+			if s.ID == "discover" {
+				return s
+			}
+		}
+		t.Fatalf("missing discover shelf for limit=%d", limit)
+		return shelf{}
+	}
+	full := findDiscover(20)
+	if full.Total != 5 || len(full.Entities) != 5 {
+		t.Fatalf("full discover total=%d len=%d, want 5", full.Total, len(full.Entities))
+	}
+	sub := findDiscover(2)
+	if sub.Total != 4 || len(sub.Entities) != 2 {
+		t.Fatalf("limited discover total=%d len=%d, want total=4 len=2", sub.Total, len(sub.Entities))
+	}
+	if sub.Entities[0].ID == sub.Entities[1].ID {
+		t.Fatalf("discover returned duplicate id %q", sub.Entities[0].ID)
+	}
+	allowed := map[string]bool{"gi4": true, "gi7": true, "gi8": true, "gi9": true, "gi10": true}
+	for _, ent := range sub.Entities {
+		if !allowed[ent.ID] {
+			t.Fatalf("discover returned unexpected id %q", ent.ID)
+		}
+	}
+}

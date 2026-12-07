@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"monstrobook/internal/db"
 	"monstrobook/internal/db/dbtest"
@@ -234,5 +235,198 @@ func TestOpenOrCreateLeavesAnExistingDatabaseAlone(t *testing.T) {
 	}
 	if !bytes.Equal(before, after) {
 		t.Fatal("OpenOrCreate rewrote an existing database")
+	}
+}
+
+func TestTuneWALReadPoolIndexesAndCleanClose(t *testing.T) {
+	path := createdCopy(t)
+	d, err := db.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = d.Close()
+		}
+	}()
+
+	ctx := context.Background()
+	if err := d.Tune(ctx); err != nil {
+		t.Fatalf("Tune: %v", err)
+	}
+	// Calling Tune a second time must be idempotent.
+	if err := d.Tune(ctx); err != nil {
+		t.Fatalf("second Tune: %v", err)
+	}
+
+	var journalMode string
+	if err := d.Get(ctx, &journalMode, "PRAGMA journal_mode"); err != nil {
+		t.Fatalf("read journal_mode: %v", err)
+	}
+	if journalMode != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+
+	// Mutating PRAGMAs and DML ... RETURNING via Get/Select must route to the write handle.
+	var checkpoint struct {
+		Busy         int `db:"busy"`
+		Log          int `db:"log"`
+		Checkpointed int `db:"checkpointed"`
+	}
+	if err := d.Get(ctx, &checkpoint, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatalf("wal_checkpoint via Get: %v", err)
+	}
+	if err := d.Insert(ctx, "authors", db.Author{
+		ID:        "returning-author",
+		Name:      db.Ptr("Returning"),
+		CreatedAt: db.Now(),
+		UpdatedAt: db.Now(),
+	}); err != nil {
+		t.Fatalf("insert returning-author: %v", err)
+	}
+	var deleted []string
+	if err := d.Select(ctx, &deleted, "DELETE FROM authors WHERE id = ? RETURNING id", "returning-author"); err != nil {
+		t.Fatalf("DELETE RETURNING via Select: %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != "returning-author" {
+		t.Fatalf("deleted = %v, want [returning-author]", deleted)
+	}
+
+	var indexes []string
+	if err := d.Select(ctx, &indexes, "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_monstro_%'"); err != nil {
+		t.Fatalf("list indexes: %v", err)
+	}
+	if len(indexes) != 25 {
+		t.Fatalf("created %d idx_monstro_* indexes, want 25: %v", len(indexes), indexes)
+	}
+
+	// Verify reads use the separate read pool and do not block on an open write tx.
+	txStarted := make(chan struct{})
+	releaseTx := make(chan struct{})
+	txDone := make(chan error, 1)
+	go func() {
+		txDone <- d.Tx(ctx, func(txCtx context.Context) error {
+			if err := d.Insert(txCtx, "authors", db.Author{
+				ID:        "wal-tx-author",
+				Name:      db.Ptr("Tx Author"),
+				CreatedAt: db.Now(),
+				UpdatedAt: db.Now(),
+			}); err != nil {
+				return err
+			}
+			close(txStarted)
+			<-releaseTx
+			return nil
+		})
+	}()
+
+	<-txStarted
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var count int
+	if err := d.Get(readCtx, &count, "SELECT COUNT(*) FROM authors"); err != nil {
+		close(releaseTx)
+		t.Fatalf("concurrent read while write tx open: %v", err)
+	}
+	close(releaseTx)
+	if err := <-txDone; err != nil {
+		t.Fatalf("write tx: %v", err)
+	}
+
+	// Concurrent reads and writes under -race.
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			a := db.Author{
+				ID:        filepath.Join("author", string(rune('a'+id))),
+				Name:      db.Ptr("Concurrent"),
+				CreatedAt: db.Now(),
+				UpdatedAt: db.Now(),
+			}
+			if err := d.Tx(ctx, func(txCtx context.Context) error {
+				return d.Insert(txCtx, "authors", a)
+			}); err != nil {
+				errs <- err
+			}
+		}(i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var rows []db.Author
+			if err := d.Select(ctx, &rows, "SELECT * FROM authors"); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent read/write: %v", err)
+		}
+	}
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closed = true
+
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(path + suffix); !os.IsNotExist(err) {
+			t.Fatalf("file %s still exists after Close (err=%v)", path+suffix, err)
+		}
+	}
+
+	reopened, err := db.Open(path)
+	if err != nil {
+		t.Fatalf("reopen after Close: %v", err)
+	}
+	defer reopened.Close()
+
+	if err := reopened.Get(ctx, &journalMode, "PRAGMA journal_mode"); err != nil {
+		t.Fatalf("reopened journal_mode: %v", err)
+	}
+	if journalMode != "delete" {
+		t.Fatalf("reopened journal_mode = %q, want delete", journalMode)
+	}
+	var finalAuthors int
+	if err := reopened.Get(ctx, &finalAuthors, "SELECT COUNT(*) FROM authors"); err != nil {
+		t.Fatalf("count authors after reopen: %v", err)
+	}
+	if finalAuthors != 9 {
+		t.Fatalf("authors after reopen = %d, want 9", finalAuthors)
+	}
+}
+
+func TestTuneRespectsDeleteJournalModeEnv(t *testing.T) {
+	t.Setenv("SQLITE_JOURNAL_MODE", "DELETE")
+	path := createdCopy(t)
+	d, err := db.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	ctx := context.Background()
+	if err := d.Tune(ctx); err != nil {
+		t.Fatalf("Tune: %v", err)
+	}
+	var journalMode string
+	if err := d.Get(ctx, &journalMode, "PRAGMA journal_mode"); err != nil {
+		t.Fatalf("journal_mode: %v", err)
+	}
+	if journalMode != "delete" {
+		t.Fatalf("journal_mode = %q, want delete", journalMode)
+	}
+	var indexes int
+	if err := d.Get(ctx, &indexes, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_monstro_%'"); err != nil {
+		t.Fatalf("count indexes: %v", err)
+	}
+	if indexes != 25 {
+		t.Fatalf("indexes = %d, want 25", indexes)
 	}
 }

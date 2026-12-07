@@ -74,6 +74,9 @@ func connect(path string, wrap func(driver.Conn) driver.Conn) (*DB, error) {
 	q.Set("mode", "rw")
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "synchronous(NORMAL)") // standard SQLite setting; connection-local, DB file unchanged
+	q.Add("_pragma", "cache_size(-65536)")  // 64 MiB page cache per connection; memory-only, DB file unchanged
+	q.Add("_pragma", "temp_store(MEMORY)")  // keep temp B-trees in memory; memory-only, DB file unchanged
 	u.RawQuery = q.Encode()
 	sqlDB := sql.OpenDB(sqliteConnector{dsn: u.String(), wrap: wrap})
 	sqlDB.SetMaxOpenConns(1)
@@ -90,7 +93,9 @@ func connect(path string, wrap func(driver.Conn) driver.Conn) (*DB, error) {
 		}
 		return nil, errors.New("db: SQLite foreign_keys is not enabled")
 	}
-	return newDB(sqlDB), nil
+	d := newDB(sqlDB)
+	d.path = abs
+	return d, nil
 }
 
 // sqliteConnector opens SQLite connections wrapped in guardedConn (and an
@@ -243,8 +248,29 @@ func Open(path string) (*DB, error) {
 	return d, nil
 }
 
-// Close closes the database.
-func (d *DB) Close() error { return d.x.Close() }
+// Close closes the read pool (if open), checkpoints and restores DELETE
+// journal mode if WAL was enabled so clean shutdown leaves a single file with
+// no -wal/-shm files for upstream rollback, and closes the write handle.
+func (d *DB) Close() error {
+	var errs []error
+	if d.read != nil {
+		if err := d.read.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close read pool: %w", err))
+		}
+		d.read = nil
+	}
+	if d.walEnabled {
+		// Best-effort checkpoint and restore rollback-journal mode; ignore
+		// errors if the database is already closed or read-only.
+		_, _ = d.x.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+		_, _ = d.x.Exec("PRAGMA journal_mode = DELETE")
+		d.walEnabled = false
+	}
+	if err := d.x.Close(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
 
 func (d *DB) validate(ctx context.Context) error {
 	var current, maxVersion string

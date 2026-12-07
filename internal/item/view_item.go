@@ -131,7 +131,11 @@ func (it Item) Expanded(prefixes []string) Expanded {
 // Minified is the shelf and collection shape. A podcast reports numEpisodes
 // and size 0, as upstream loads it without episodes.
 func (it Item) Minified(prefixes []string) Minified {
-	m := Minified{Head: it.head(), NumFiles: len(it.LibraryFiles.V), Size: it.Size}
+	numFiles := len(it.LibraryFiles.V)
+	if it.hasNumFiles {
+		numFiles = it.numFiles
+	}
+	m := Minified{Head: it.head(), NumFiles: numFiles, Size: it.Size}
 	switch {
 	case it.Book != nil:
 		m.Media = it.Book.Minified(prefixes)

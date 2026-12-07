@@ -15,6 +15,9 @@ type Item struct {
 	db.LibraryItem
 	Book    *Book
 	Podcast *Podcast
+
+	numFiles    int
+	hasNumFiles bool
 }
 
 // Book is a books row with its authors and series in stored order
@@ -23,6 +26,15 @@ type Book struct {
 	db.Book
 	Authors []Author
 	Series  []SeriesRef
+
+	minifiedCounts *bookCounts
+}
+
+type bookCounts struct {
+	NumChapters   int   `db:"numChapters"`
+	NumAudioFiles int   `db:"numAudioFiles"`
+	NumTracks     int   `db:"numTracks"`
+	AudioSize     int64 `db:"audioSize"`
 }
 
 // Podcast is a podcasts row. Episodes is nil unless Options.Episodes was set

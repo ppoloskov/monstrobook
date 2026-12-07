@@ -95,7 +95,7 @@ func (h *Handler) subseriesPage(w http.ResponseWriter, r *http.Request, s librar
 	if err != nil {
 		return httpx.Internal("database read failed", err)
 	}
-	loaded, err := item.Load(ctx, h.db, ids, item.Options{})
+	loaded, err := item.Load(ctx, h.db, ids, item.Options{Minified: true})
 	if err != nil {
 		return httpx.Internal("database read failed", err)
 	}

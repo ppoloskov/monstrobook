@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"os"
 
@@ -22,5 +23,13 @@ func OpenDatabase(cfg config.Config) (*db.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return db.OpenOrCreate(db.FilePath(cfg.ConfigPath), defaults)
+	d, err := db.OpenOrCreate(db.FilePath(cfg.ConfigPath), defaults)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.Tune(context.Background()); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("tune database: %w", err)
+	}
+	return d, nil
 }
