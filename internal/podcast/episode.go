@@ -182,7 +182,9 @@ func (h *Handler) trimOldest(ctx context.Context, it *item.Item, justAdded strin
 		if ep.ID == justAdded || file.Metadata.Path == "" {
 			continue
 		}
-		if err := os.Remove(file.Metadata.Path); err != nil {
+		unignore := h.ignoreWatch(db.Val(it.Path))
+		defer unignore()
+		if err := os.Remove(file.Metadata.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("podcast: remove oldest episode file", "path", file.Metadata.Path, "error", err)
 			return nil
 		}

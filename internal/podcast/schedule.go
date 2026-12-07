@@ -41,18 +41,40 @@ func (h *Handler) Reschedule(ctx context.Context, itemID string) {
 }
 
 // runScheduled checks the feed of an auto-download podcast and queues the
-// episodes published since its last check (PodcastManager.runEpisodeCheck).
+// episodes published since its latest episode, falling back to its last check
+// when it has no dated episodes (PodcastManager.runEpisodeCheck,
+// PodcastManager.js:325-336).
 func (h *Handler) runScheduled(itemID string) {
+	h.mu.Lock()
+	if h.closed || h.running[itemID] {
+		h.mu.Unlock()
+		return
+	}
+	h.running[itemID] = true
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.running, itemID)
+		h.mu.Unlock()
+	}()
+
 	ctx := h.ctx
 	it, err := h.load(ctx, itemID)
 	if err != nil || it.Podcast == nil || it.Podcast.FeedURL == nil || !bool(it.Podcast.AutoDownloadEpisodes) {
 		return
 	}
 	title, feedURL := db.Val(it.Podcast.Title), *it.Podcast.FeedURL
-	after := lastCheck(it)
-	slog.Info("podcast: runEpisodeCheck", "podcast", title, "lastCheck", time.UnixMilli(after).UTC().Format(time.RFC3339)) // PodcastManager.js:329
+	checked := lastCheck(it)
+	after := latestEpisodePublishedAt(it)
+	if after == 0 {
+		after = checked
+	}
+	slog.Info("podcast: runEpisodeCheck", "podcast", title, "lastCheck", time.UnixMilli(checked).UTC().Format(time.RFC3339), "after", time.UnixMilli(after).UTC().Format(time.RFC3339)) // PodcastManager.js:329
 	parsed, err := h.fetchFeed(ctx, feedURL)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		slog.Error("podcast: failed to get feed", "podcast", title, "feed", feedURL, "error", err)
 		h.feedFailed(ctx, it)
 		return
@@ -60,9 +82,6 @@ func (h *Handler) runScheduled(itemID string) {
 	h.mu.Lock()
 	delete(h.failed, itemID)
 	h.mu.Unlock()
-	for _, ep := range it.Podcast.Episodes {
-		after = max(after, ep.PublishedAt.Millis())
-	}
 	if found := filterNew(parsed.Episodes, it, after, int(db.Val(it.Podcast.MaxNewEpisodesToDownload))); len(found) > 0 {
 		if err := h.enqueue(it, found, true); err != nil {
 			slog.Error("podcast: queue new episodes", "item", itemID, "error", err)
@@ -114,6 +133,18 @@ func lastCheck(it *item.Item) int64 {
 		return t.Millis()
 	}
 	return 0
+}
+
+// latestEpisodePublishedAt is the newest episode publishedAt in milliseconds,
+// or 0 when the podcast has no dated episodes (Podcast.getLatestEpisodePublishedAt).
+func latestEpisodePublishedAt(it *item.Item) int64 {
+	var latest int64
+	for _, ep := range it.Podcast.Episodes {
+		if !ep.PublishedAt.IsZero() {
+			latest = max(latest, ep.PublishedAt.Millis())
+		}
+	}
+	return latest
 }
 
 // filterNew picks the feed episodes published after the cutoff whose guid and

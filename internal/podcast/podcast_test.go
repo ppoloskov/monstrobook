@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -851,5 +852,259 @@ func TestHardDeleteRejectsPathsOutsideItemDir(t *testing.T) {
 	}
 	if _, err := os.Stat(inside); !os.IsNotExist(err) {
 		t.Fatalf("file inside item dir survived hard delete: %v", err)
+	}
+}
+
+func TestScheduledRunUsesLatestEpisodePubDateOverLastCheck(t *testing.T) {
+	r, srv := newRig(t), newEpisodeServer(t)
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.ReplaceAll(feedXML(feedItem("TopOfHour", "top-hour-1", "Mon, 07 Dec 2026 06:00:00 GMT", "/fresh.wav")), "EPIS", srv.URL)))
+	}))
+	defer feed.Close()
+	// Simulate an hourly cron check that ran at 06:00:03 UTC before the 06:00:00
+	// episode propagated to the RSS CDN: the next check must still pick it up
+	// because the latest downloaded episode is older than 06:00:00.
+	r.sql(t, `UPDATE podcasts SET feedURL=?,autoDownloadEpisodes=1,lastEpisodeCheck=? WHERE id=?`, feed.URL, "2026-12-07 06:00:03.000 +00:00", testPod)
+	r.h.runScheduled(testItem)
+	r.waitEvent(t, "episode_added")
+	r.idle(t)
+	if n := r.count(t, `SELECT COUNT(*) FROM podcastEpisodes WHERE title='TopOfHour'`); n != 1 {
+		t.Fatalf("TopOfHour rows = %d, want 1", n)
+	}
+
+	// Without any dated episodes, runScheduled falls back to lastEpisodeCheck.
+	r.sql(t, `DELETE FROM podcastEpisodes WHERE podcastId=?`, testPod)
+	r.sql(t, `UPDATE podcasts SET lastEpisodeCheck=? WHERE id=?`, "2026-12-07 06:00:03.000 +00:00", testPod)
+	r.h.runScheduled(testItem)
+	r.idle(t)
+	if n := r.count(t, `SELECT COUNT(*) FROM podcastEpisodes WHERE podcastId='`+testPod+`'`); n != 0 {
+		t.Fatalf("episodes downloaded despite lastEpisodeCheck cutoff = %d, want 0", n)
+	}
+}
+
+func TestFetchFeedHonorsConfiguredTimeout(t *testing.T) {
+	r := newRig(t)
+	r.h.feedTimeout = 40 * time.Millisecond
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		<-req.Context().Done()
+	}))
+	defer slow.Close()
+	if _, err := r.h.fetchFeed(context.Background(), slow.URL); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("fetchFeed err = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestTrimOldestDeletesMissingFileEpisode(t *testing.T) {
+	r := newRig(t)
+	r.sql(t, `UPDATE podcasts SET maxEpisodesToKeep=2 WHERE id=?`, testPod)
+
+	// Find the oldest dated episode in the fixture and point its audioFile at a missing path.
+	it, err := r.h.load(context.Background(), testItem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(it.Podcast.Episodes) != 3 {
+		t.Fatalf("initial episodes = %d, want 3", len(it.Podcast.Episodes))
+	}
+	oldest := slices.MinFunc(it.Podcast.Episodes, func(a, b item.Episode) int {
+		return a.PublishedAt.Compare(b.PublishedAt.Time)
+	})
+	var raw db.JSON[db.AudioFile]
+	if err := r.d.Get(context.Background(), &raw, `SELECT audioFile FROM podcastEpisodes WHERE id=?`, oldest.ID); err != nil {
+		t.Fatal(err)
+	}
+	raw.V.Metadata.Path = filepath.Join(r.root, "already-gone.mp3")
+	encoded, err := json.Marshal(raw.V)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.sql(t, `UPDATE podcastEpisodes SET audioFile=? WHERE id=?`, string(encoded), oldest.ID)
+
+	it, err = r.h.load(context.Background(), testItem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var watchCalls, unwatchCalls int
+	r.h.SetWatchIgnore(func(dir string) func() {
+		if dir != r.root {
+			t.Errorf("watchIgnore dir = %q, want %q", dir, r.root)
+		}
+		watchCalls++
+		return func() { unwatchCalls++ }
+	})
+
+	if err := r.h.trimOldest(context.Background(), it, "just-added"); err != nil {
+		t.Fatalf("trimOldest err = %v", err)
+	}
+	if n := r.count(t, `SELECT COUNT(*) FROM podcastEpisodes WHERE id='`+oldest.ID+`'`); n != 0 {
+		t.Errorf("oldest episode row survived ENOENT trim: count=%d", n)
+	}
+	if n := r.count(t, `SELECT COUNT(*) FROM podcastEpisodes`); n != 2 {
+		t.Errorf("episode rows = %d, want 2", n)
+	}
+	if n := r.count(t, `SELECT numEpisodes FROM podcasts WHERE id='`+testPod+`'`); n != 2 {
+		t.Errorf("numEpisodes = %d, want 2", n)
+	}
+	if watchCalls != 1 || unwatchCalls != 1 {
+		t.Errorf("watchIgnore calls = %d, unwatch = %d, want 1/1", watchCalls, unwatchCalls)
+	}
+}
+
+func TestRunScheduledSkipsOverlapAndIgnoresCloseCancel(t *testing.T) {
+	t.Run("overlap", func(t *testing.T) {
+		r := newRig(t)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var mu sync.Mutex
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			hits++
+			n := hits
+			mu.Unlock()
+			if n == 1 {
+				close(started)
+				<-release
+			}
+			_, _ = w.Write([]byte(feedXML(feedItem("Old", "old", "Mon, 02 Jan 2006 15:04:05 GMT", "/old.wav"))))
+		}))
+		defer srv.Close()
+		r.sql(t, `UPDATE podcasts SET feedURL=?,autoDownloadEpisodes=1 WHERE id=?`, srv.URL, testPod)
+
+		done := make(chan struct{})
+		go func() {
+			r.h.runScheduled(testItem)
+			close(done)
+		}()
+		<-started
+		// Concurrent check for the same item must be skipped while first is running.
+		r.h.runScheduled(testItem)
+		close(release)
+		<-done
+
+		mu.Lock()
+		gotHits := hits
+		mu.Unlock()
+		if gotHits != 1 {
+			t.Errorf("feed server hits = %d, want 1", gotHits)
+		}
+	})
+
+	t.Run("close cancel", func(t *testing.T) {
+		r := newRig(t)
+		started := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			close(started)
+			<-req.Context().Done()
+		}))
+		defer srv.Close()
+		r.sql(t, `UPDATE podcasts SET feedURL=?,autoDownloadEpisodes=1 WHERE id=?`, srv.URL, testPod)
+
+		done := make(chan struct{})
+		go func() {
+			r.h.runScheduled(testItem)
+			close(done)
+		}()
+		<-started
+		r.h.Close()
+		<-done
+
+		select {
+		case n := <-r.notes:
+			t.Fatalf("unexpected notification on Close cancel: %+v", n)
+		default:
+		}
+		r.h.mu.Lock()
+		failedCount := r.h.failed[testItem]
+		r.h.mu.Unlock()
+		if failedCount != 0 {
+			t.Errorf("failed count = %d, want 0", failedCount)
+		}
+		if r.count(t, `SELECT autoDownloadEpisodes FROM podcasts WHERE id='`+testPod+`'`) != 1 {
+			t.Errorf("autoDownloadEpisodes disabled by Close cancel")
+		}
+	})
+}
+
+func TestParseFeedPSCChaptersRequireDuration(t *testing.T) {
+	mkFeed := func(durationTag string) []byte {
+		return []byte(`<?xml version="1.0"?><rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:psc="http://podlove.org/simple-chapters"><channel><title>Cast</title><item><title>E1</title>` +
+			durationTag +
+			`<psc:chapters><psc:chapter start="00:00:00" title="Intro"/><psc:chapter start="00:05:00" title="Main"/></psc:chapters>` +
+			`<enclosure url="https://e.test/1.mp3" type="audio/mpeg" length="12"/></item></channel></rss>`)
+	}
+
+	withoutDur, err := parseFeed(mkFeed(""), "https://e.test/feed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := withoutDur.Episodes[0]; got.DurationSeconds != nil || len(got.Chapters) != 0 {
+		t.Errorf("without duration: durationSeconds=%v chapters=%+v, want nil and empty", got.DurationSeconds, got.Chapters)
+	}
+
+	withDur, err := parseFeed(mkFeed("<itunes:duration>00:10:00</itunes:duration>"), "https://e.test/feed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := withDur.Episodes[0]
+	want := []chapter{{ID: 0, Title: "Intro", Start: 0, End: 300}, {ID: 1, Title: "Main", Start: 300, End: 600}}
+	if got.DurationSeconds == nil || *got.DurationSeconds != 600 || !reflect.DeepEqual(got.Chapters, want) {
+		t.Errorf("with duration: durationSeconds=%v chapters=%+v, want 600 and %+v", got.DurationSeconds, got.Chapters, want)
+	}
+}
+
+func TestSetWatchIgnoreWrapsEachEpisodeDownload(t *testing.T) {
+	r, srv := newRig(t), newEpisodeServer(t)
+	var mu sync.Mutex
+	var active, ignores, unignores int
+	var dirs []string
+	var activeOnFinish []int
+
+	r.h.SetWatchIgnore(func(dir string) func() {
+		mu.Lock()
+		active++
+		ignores++
+		dirs = append(dirs, dir)
+		mu.Unlock()
+		return func() {
+			mu.Lock()
+			active--
+			unignores++
+			mu.Unlock()
+		}
+	})
+	origEmit := r.h.emit
+	r.h.emit = func(audience, name string, payload any) {
+		if name == "episode_download_finished" {
+			mu.Lock()
+			activeOnFinish = append(activeOnFinish, active)
+			mu.Unlock()
+		}
+		origEmit(audience, name, payload)
+	}
+
+	r.download(t, srv, "A", "/a.wav", "B", "/b.wav")
+	r.waitEvent(t, "episode_download_finished")
+	r.waitEvent(t, "episode_download_finished")
+	r.idle(t)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if ignores != 2 || unignores != 2 || active != 0 {
+		t.Fatalf("ignores=%d unignores=%d active=%d, want 2/2/0", ignores, unignores, active)
+	}
+	if !reflect.DeepEqual(activeOnFinish, []int{0, 0}) {
+		t.Errorf("active watch ignores at episode_download_finished = %v, want [0 0]", activeOnFinish)
+	}
+	if !reflect.DeepEqual(dirs, []string{r.root, r.root}) {
+		t.Errorf("watchIgnore dirs = %v, want [%s %s]", dirs, r.root, r.root)
+	}
+
+	// Clearing with nil must be safe.
+	r.h.SetWatchIgnore(nil)
+	if unignore := r.h.ignoreWatch(r.root); unignore == nil {
+		t.Fatal("ignoreWatch returned nil unignore func")
+	} else {
+		unignore()
 	}
 }

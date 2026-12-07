@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/mmcdole/gofeed"
 	ext "github.com/mmcdole/gofeed/extensions"
@@ -88,7 +87,11 @@ func (h *Handler) fetchFeed(ctx context.Context, rawURL string) (*feed, error) {
 	if feedURL == "" {
 		return nil, errors.New("invalid feed URL")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	timeout := h.feedTimeout
+	if timeout <= 0 {
+		timeout = defaultFeedTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
 	if err != nil {
@@ -226,9 +229,10 @@ func parseEpisode(it *gofeed.Item) (feedEpisode, bool) {
 	seconds := durationSeconds(itunes.Duration)
 	if seconds > 0 {
 		ep.DurationSeconds = &seconds
-	}
-	if psc := first(it.Extensions, "psc", "chapters"); psc != nil {
-		ep.Chapters = append(ep.Chapters, pscChapters(psc.Children["chapter"], seconds)...)
+		// podcastUtils.js:227: psc:chapters requires durationSeconds > 0 so the final chapter has a valid end.
+		if psc := first(it.Extensions, "psc", "chapters"); psc != nil {
+			ep.Chapters = append(ep.Chapters, pscChapters(psc.Children["chapter"], seconds)...)
+		}
 	}
 	if ch := first(it.Extensions, "podcast", "chapters"); ch != nil {
 		kind := strings.TrimSpace(ch.Attrs["type"])

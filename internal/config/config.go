@@ -29,6 +29,9 @@ type Config struct {
 	// failed episode checks before a podcast's auto-download is switched off;
 	// 0 never switches it off.
 	MaxFailedEpisodeChecks int
+	// PodcastFeedTimeout is PODCAST_DOWNLOAD_TIMEOUT (Server.js:118) in
+	// milliseconds, bounding RSS feed fetches; defaults to 60s.
+	PodcastFeedTimeout time.Duration
 }
 
 // Auth is the token lifetime and login rate-limit environment. The zero value
@@ -163,6 +166,7 @@ func LoadArgs(args []string) (Config, error) {
 		Source:    source,
 		JWTSecret: os.Getenv("JWT_SECRET_KEY"), Auth: authFromEnv(),
 		MaxFailedEpisodeChecks: envInt("MAX_FAILED_EPISODE_CHECKS", 24, true),
+		PodcastFeedTimeout:     time.Duration(envInt("PODCAST_DOWNLOAD_TIMEOUT", 60_000, false)) * time.Millisecond,
 	}, nil
 }
 

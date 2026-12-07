@@ -28,7 +28,10 @@ import (
 // NotifyFunc delivers a notification event (notify.Handler.TriggerEvent).
 type NotifyFunc func(ctx context.Context, event string, data map[string]any) error
 
-const defaultDownloadTimeout = 30 * time.Minute
+const (
+	defaultFeedTimeout     = 60 * time.Second
+	defaultDownloadTimeout = 30 * time.Minute
+)
 
 // Handler serves the podcast routes and runs the download queue and the
 // auto-download schedule. One mutex guards the queue, the cron entries and the
@@ -42,6 +45,7 @@ type Handler struct {
 	// announcePlaylists tells playlist owners about a deleted episode; may be nil.
 	announcePlaylists func(ctx context.Context, changes []item.PlaylistChange)
 	client            *http.Client
+	feedTimeout       time.Duration
 	downloadTimeout   time.Duration
 	maxFailedChecks   int
 	ctx               context.Context // canceled by Close; every background job uses it
@@ -50,19 +54,25 @@ type Handler struct {
 
 	// mu guards the fields below. Emitters are called with mu held and must
 	// not call back into the Handler (the realtime hub does not).
-	mu      sync.Mutex
-	closed  bool
-	queue   []*download
-	current *download
-	cron    *cron.Cron
-	entries map[string]cron.EntryID // item id -> auto-download cron entry
-	failed  map[string]int          // item id -> consecutive failed feed checks
+	mu          sync.Mutex
+	closed      bool
+	queue       []*download
+	current     *download
+	cron        *cron.Cron
+	entries     map[string]cron.EntryID // item id -> auto-download cron entry
+	failed      map[string]int          // item id -> consecutive failed feed checks
+	running     map[string]bool         // item id -> in-flight scheduled check
+	watchIgnore func(dir string) func()
 }
 
 // New returns a Handler (announcePlaylists is item.Deps.AnnouncePlaylists; filters is the filter menu cache a created podcast invalidates) and schedules every podcast with auto-download on.
 func New(d *db.DB, st *settings.Store, filters *filterdata.Cache, cfg config.Config, emit events.Emitter, notify NotifyFunc, announcePlaylists func(context.Context, []item.PlaylistChange)) *Handler {
-	h := &Handler{db: d, settings: st, filters: filters, emit: emit, notify: notify, announcePlaylists: announcePlaylists, client: httpx.NewSafeClient(), downloadTimeout: defaultDownloadTimeout, maxFailedChecks: cfg.MaxFailedEpisodeChecks,
-		cron: cronspec.New(), entries: map[string]cron.EntryID{}, failed: map[string]int{}}
+	feedTimeout := cfg.PodcastFeedTimeout
+	if feedTimeout <= 0 {
+		feedTimeout = defaultFeedTimeout
+	}
+	h := &Handler{db: d, settings: st, filters: filters, emit: emit, notify: notify, announcePlaylists: announcePlaylists, client: httpx.NewSafeClient(), feedTimeout: feedTimeout, downloadTimeout: defaultDownloadTimeout, maxFailedChecks: cfg.MaxFailedEpisodeChecks,
+		cron: cronspec.New(), entries: map[string]cron.EntryID{}, failed: map[string]int{}, running: map[string]bool{}}
 	h.ctx, h.stop = context.WithCancel(context.Background())
 	var ids []string
 	err := d.Select(h.ctx, &ids, `SELECT li.id FROM libraryItems li JOIN podcasts p ON p.id=li.mediaId WHERE li.mediaType='podcast' AND p.autoDownloadEpisodes=1`)
@@ -74,6 +84,31 @@ func New(d *db.DB, st *settings.Store, filters *filterdata.Cache, cfg config.Con
 	}
 	h.cron.Start()
 	return h
+}
+
+// SetWatchIgnore installs a hook called around episode file writes or deletes
+// in a podcast directory; the returned func re-enables watching. Passing nil
+// clears the hook.
+func (h *Handler) SetWatchIgnore(fn func(dir string) func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.watchIgnore = fn
+}
+
+func (h *Handler) ignoreWatch(dir string) func() {
+	if dir == "" {
+		return func() {}
+	}
+	h.mu.Lock()
+	fn := h.watchIgnore
+	h.mu.Unlock()
+	if fn == nil {
+		return func() {}
+	}
+	if unignore := fn(dir); unignore != nil {
+		return unignore
+	}
+	return func() {}
 }
 
 // Close cancels the running download, drops the queue, stops the schedule and

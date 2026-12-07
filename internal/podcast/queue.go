@@ -124,20 +124,27 @@ func (h *Handler) start(d *download) {
 func (h *Handler) work(d *download) {
 	defer h.wg.Done()
 	for d != nil {
-		path, err := h.fetch(d)
-		if err == nil {
-			err = h.register(d, path)
-		}
-		if err != nil {
-			slog.Error("podcast: episode download failed", "episode", d.title(), "error", err)
-			if path != "" {
-				_ = os.Remove(path) // the file is not in the library; best effort
-			}
-		} else {
-			slog.Info("podcast: downloaded episode", "episode", d.title())
-		}
+		err := h.downloadOne(d)
 		d = h.finish(d, err)
 	}
+}
+
+func (h *Handler) downloadOne(d *download) error {
+	unignore := h.ignoreWatch(db.Val(d.item.Path))
+	defer unignore()
+	path, err := h.fetch(d)
+	if err == nil {
+		err = h.register(d, path)
+	}
+	if err != nil {
+		slog.Error("podcast: episode download failed", "episode", d.title(), "error", err)
+		if path != "" {
+			_ = os.Remove(path) // the file is not in the library; best effort
+		}
+	} else {
+		slog.Info("podcast: downloaded episode", "episode", d.title())
+	}
+	return err
 }
 
 // finish records the outcome of d and starts the next queued download, which

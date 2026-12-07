@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadRouterBasePathAndPort(t *testing.T) {
@@ -94,5 +95,31 @@ func TestConfigStringRedactsJWTSecret(t *testing.T) {
 	empty := Config{Port: 3333}
 	if s := fmt.Sprintf("%+v", empty); strings.Contains(s, "[REDACTED]") {
 		t.Fatalf("empty JWTSecret should not be marked redacted: %s", s)
+	}
+}
+
+func TestLoadPodcastFeedTimeout(t *testing.T) {
+	tests := []struct {
+		name string
+		val  string
+		want time.Duration
+	}{
+		{name: "default", val: "", want: 60 * time.Second},
+		{name: "custom ms", val: "90000", want: 90 * time.Second},
+		{name: "zero falls back", val: "0", want: 60 * time.Second},
+		{name: "negative falls back", val: "-100", want: 60 * time.Second},
+		{name: "invalid falls back", val: "nope", want: 60 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PODCAST_DOWNLOAD_TIMEOUT", tc.val)
+			cfg, err := LoadArgs(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.PodcastFeedTimeout != tc.want {
+				t.Fatalf("PodcastFeedTimeout = %v, want %v", cfg.PodcastFeedTimeout, tc.want)
+			}
+		})
 	}
 }
