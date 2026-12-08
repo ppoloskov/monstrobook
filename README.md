@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="images/monstrobook.png" alt="Monstrobook mascot" width="220">
+</p>
+
 # Monstrobook
 
 A fast, standalone Go server implementing the **Audiobookshelf v2.38.0** server
@@ -9,14 +13,18 @@ SQLite rollback compatibility.
 
 ## History & Design Principles
 
-Monstrobook started in late October 2026 to fix repeated OOM kills on a
-self-hosted Node.js Audiobookshelf pod (which spiked past 2.1 GiB of working
-set during routine operation). After an initial `map[string]any`-heavy port and
-a detour through a 532k-LOC static test harness, the project went through a
-4-wave greenfield rewrite and replaced the static harness with a live
-**Twin-Server Differential Oracle** that runs pinned upstream TypeScript and Go
-side by side and drove 768 divergences down to 0. For the full story, see
-[archive/JOURNEY.md](archive/JOURNEY.md).
+<p align="center">
+  <img src="images/slop_ahead.png" alt="Slop Ahead" width="140">
+</p>
+
+Monstrobook is a heavily AI-assisted engineering project started in late October
+2026 to fix repeated OOM kills on a self-hosted Node.js Audiobookshelf pod
+(which spiked past 2.1 GiB of working set during routine operation). After an
+initial `map[string]any`-heavy port and a detour through a 532k-LOC static test
+harness, the project went through a 4-wave greenfield rewrite and replaced the
+static harness with a live **Twin-Server Differential Oracle** that runs pinned
+upstream TypeScript and Go side by side and drove 768 divergences down to 0. For
+the full story, see [archive/JOURNEY.md](archive/JOURNEY.md).
 
 The architecture follows five core principles (see
 [ARCHITECTURE.md](ARCHITECTURE.md)):
