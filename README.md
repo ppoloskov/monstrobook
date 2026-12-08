@@ -1,10 +1,48 @@
 # Monstrobook
 
-A fast, standalone Go server implementing the **Audiobookshelf v2.37.2** server
-protocol and SQLite schema. It serves the official upstream v2.37.2 web UI
-(pulled directly from `ghcr.io/advplyr/audiobookshelf:2.37.2` in Docker) and
-supports official iOS, Android, and third-party mobile apps as a drop-in
-replacement with bidirectional SQLite rollback compatibility.
+A fast, standalone Go server implementing the **Audiobookshelf v2.38.0** server
+protocol and SQLite schema. It serves the official upstream v2.38.0 web UI
+(pulled directly from `ghcr.io/advplyr/audiobookshelf:2.38.0` in Docker, with
+an experimental `:v3` React UI image workflow) and supports official iOS,
+Android, and third-party mobile apps as a drop-in replacement with bidirectional
+SQLite rollback compatibility.
+
+## History & Design Principles
+
+Monstrobook started in late October 2026 to fix repeated OOM kills on a
+self-hosted Node.js Audiobookshelf pod (which spiked past 2.1 GiB of working
+set during routine operation). After an initial `map[string]any`-heavy port and
+a detour through a 532k-LOC static test harness, the project went through a
+4-wave greenfield rewrite and replaced the static harness with a live
+**Twin-Server Differential Oracle** that runs pinned upstream TypeScript and Go
+side by side and drove 768 divergences down to 0. For the full story, see
+[archive/JOURNEY.md](archive/JOURNEY.md).
+
+The architecture follows five core principles (see
+[ARCHITECTURE.md](ARCHITECTURE.md)):
+
+1. **Two fixed contracts — everything else is idiomatic Go.** The SQLite
+   database (`/config` + `/metadata`) and the real-client wire protocol (HTTP
+   routes, JSON types, auth flows, Socket.IO events) stay strictly compatible
+   with upstream Audiobookshelf so you can switch back and forth at any time.
+   Internal JS quirks (Express error HTML, `Number()` coercion, Sequelize
+   internals) are not emulated.
+2. **Prove parity against the real upstream server.** Every CI run boots pinned
+   upstream TypeScript `v2.38.0` alongside Go and diffs HTTP responses, all 26
+   SQLite tables + `typeof()` storage classes, 3-audience Socket.IO broadcasts,
+   filesystem/`metadata.json`, outbound stubs, and bidirectional TS↔Go rollback.
+3. **Typed, simple, compiler-enforced Go.** Typed structs over `map[string]any`,
+   explicit `db.Tx` context-carried transactions, `log/slog` logging, and a
+   strict acyclic package DAG (`internal/*`) enforced by the Go compiler rather
+   than lint ratchets.
+4. **Zero-CGO, minimal runtime footprint.** `CGO_ENABLED=0` static binaries with
+   pure-Go SQLite (WAL + read/write pools + additive non-breaking indexes that
+   checkpoint cleanly on shutdown) and seek-based pure-Go audio probing,
+   lossless cover extraction, and JPEG/PNG resizing — keeping `ffmpeg`/`ffprobe`
+   only for transcoding, M4B encoding, and exotic-format fallback.
+5. **Security and resource bounds by default.** Request body limits, SSRF
+   protection, secret redaction, strict per-user/per-library authorization and
+   Socket.IO event scoping, and bounded idle/session/download lifecycles.
 
 ## Quick Start
 
@@ -17,7 +55,7 @@ docker compose up -d
 ```
 
 Or build the multi-stage image locally (uses
-`ghcr.io/advplyr/audiobookshelf:2.37.2` for `/app/client/dist` — no Node build
+`ghcr.io/advplyr/audiobookshelf:2.38.0` for `/app/client/dist` — no Node build
 required):
 
 ```sh
@@ -32,7 +70,7 @@ docker run -d \
   monstrobook
 ```
 
-Existing Audiobookshelf v2.37.2 `/config` and `/metadata` volumes work
+Existing Audiobookshelf v2.37.2 / v2.38.0 `/config` and `/metadata` volumes work
 unchanged, and can be reopened by the upstream TypeScript server at any time.
 
 ### Local Build & Test
