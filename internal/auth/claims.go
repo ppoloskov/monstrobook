@@ -63,7 +63,7 @@ func parse(secret []byte, token string, now time.Time) (Claims, error) {
 	case errors.Is(err, jwt.ErrTokenExpired):
 		return Claims{}, ErrExpired
 	case err != nil:
-		return Claims{}, fmt.Errorf("%w: %v", errInvalidToken, err)
+		return Claims{}, fmt.Errorf("%w: %w", errInvalidToken, err)
 	case claims.UserID == "" && claims.Type != typeRefresh && !(claims.isAPIKey() && claims.KeyID != ""):
 		return Claims{}, fmt.Errorf("%w: no userId", errInvalidToken)
 	}

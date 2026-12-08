@@ -2,7 +2,7 @@ package httpx
 
 import (
 	"bytes"
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // SHA-1 is used only for Express-compatible HTTP weak ETags, not security
 	"encoding/base64"
 	"encoding/json"
 	"fmt"

@@ -81,12 +81,12 @@ func connect(path string, wrap func(driver.Conn) driver.Conn) (*DB, error) {
 	sqlDB := sql.OpenDB(sqliteConnector{dsn: u.String(), wrap: wrap})
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
-	if err := sqlDB.Ping(); err != nil {
+	if err := sqlDB.PingContext(context.Background()); err != nil {
 		_ = sqlDB.Close() // the ping error is the one to report
 		return nil, fmt.Errorf("db: connect to database: %w", err)
 	}
 	var foreignKeys int
-	if err := sqlDB.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
+	if err := sqlDB.QueryRowContext(context.Background(), "PRAGMA foreign_keys").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
 		_ = sqlDB.Close() // the foreign_keys error is the one to report
 		if err != nil {
 			return nil, fmt.Errorf("db: read SQLite foreign_keys: %w", err)
@@ -262,8 +262,8 @@ func (d *DB) Close() error {
 	if d.walEnabled {
 		// Best-effort checkpoint and restore rollback-journal mode; ignore
 		// errors if the database is already closed or read-only.
-		_, _ = d.x.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
-		_, _ = d.x.Exec("PRAGMA journal_mode = DELETE")
+		_, _ = d.x.ExecContext(context.Background(), "PRAGMA wal_checkpoint(TRUNCATE)")
+		_, _ = d.x.ExecContext(context.Background(), "PRAGMA journal_mode = DELETE")
 		d.walEnabled = false
 	}
 	if err := d.x.Close(); err != nil {
@@ -281,10 +281,10 @@ func compatibleMigrationVersion(v string) bool {
 func (d *DB) validate(ctx context.Context) error {
 	var current, maxVersion string
 	if err := d.Get(ctx, &current, "SELECT value FROM migrationsMeta WHERE key = 'version' LIMIT 1"); err != nil {
-		return fmt.Errorf("%w: read migrationsMeta version: %v", ErrSchema, err)
+		return fmt.Errorf("%w: read migrationsMeta version: %w", ErrSchema, err)
 	}
 	if err := d.Get(ctx, &maxVersion, "SELECT value FROM migrationsMeta WHERE key = 'maxVersion' LIMIT 1"); err != nil {
-		return fmt.Errorf("%w: read migrationsMeta maxVersion: %v", ErrSchema, err)
+		return fmt.Errorf("%w: read migrationsMeta maxVersion: %w", ErrSchema, err)
 	}
 	if !compatibleMigrationVersion(current) || !compatibleMigrationVersion(maxVersion) {
 		return fmt.Errorf("%w: migration state is %q/%q; pinned baseline is %s", ErrSchema, current, maxVersion, version.Server)
@@ -292,7 +292,7 @@ func (d *DB) validate(ctx context.Context) error {
 	for _, t := range tableRows {
 		var have []string
 		if err := d.Select(ctx, &have, "SELECT name FROM pragma_table_info(?)", t.table); err != nil {
-			return fmt.Errorf("%w: inspect table %s: %v", ErrSchema, t.table, err)
+			return fmt.Errorf("%w: inspect table %s: %w", ErrSchema, t.table, err)
 		}
 		present := make(map[string]bool, len(have))
 		for _, name := range have {

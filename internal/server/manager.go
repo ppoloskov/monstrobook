@@ -149,7 +149,7 @@ func (m *Manager) restore(_ context.Context, dbTemp, stagedItems, stagedAuthors 
 		undo()
 		next, resumeErr := m.reopen(dbPath)
 		if resumeErr != nil {
-			return fmt.Errorf("restore failed: %w; recover current state: %v", err, resumeErr)
+			return fmt.Errorf("restore failed: %w; recover current state: %w", err, resumeErr)
 		}
 		m.current.Store(next)
 		return fmt.Errorf("restore failed: %w", err)

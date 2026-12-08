@@ -32,7 +32,7 @@ func DecodeLimit[T any](w http.ResponseWriter, r *http.Request, limit int64) (T,
 	err := decoder.Decode(&value)
 	if err == nil {
 		// Only whitespace may follow the value.
-		if _, err = decoder.Token(); err == io.EOF {
+		if _, err = decoder.Token(); errors.Is(err, io.EOF) {
 			return value, nil
 		}
 		if err == nil {

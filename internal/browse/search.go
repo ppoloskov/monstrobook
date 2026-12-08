@@ -298,7 +298,10 @@ func (h *Handler) searchSeries(ctx context.Context, s library.Scope, pattern str
 	books := make(map[string]item.Full, len(loaded))
 	for _, it := range loaded {
 		full := it.Full()
-		media := full.Media.(item.BookFull)
+		media, ok := full.Media.(item.BookFull)
+		if !ok {
+			continue
+		}
 		media.Metadata.Authors, media.Metadata.Series = []item.Author{}, []item.SeriesRef{}
 		full.Media = media
 		books[it.ID] = full
@@ -347,9 +350,10 @@ func (h *Handler) searchEpisodes(ctx context.Context, s library.Scope, pattern, 
 				hit.RecentEpisode = episode.Expanded(it.ID)
 			}
 		}
-		media := hit.Media.(item.PodcastExpanded)
-		media.Episodes, media.NumEpisodes, media.Size = []item.EpisodeExpanded{}, 0, 0
-		hit.Media = media
+		if media, ok := hit.Media.(item.PodcastExpanded); ok {
+			media.Episodes, media.NumEpisodes, media.Size = []item.EpisodeExpanded{}, 0, 0
+			hit.Media = media
+		}
 		out[i] = itemHit{hit}
 	}
 	return out, nil

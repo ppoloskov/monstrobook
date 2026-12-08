@@ -1,5 +1,13 @@
 version: "2"
 
+formatters:
+  enable:
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - monstrobook
+
 linters:
   default: none
   enable:
@@ -8,6 +16,14 @@ linters:
     - errcheck
     - ineffassign
     - unused
+    - bodyclose
+    - errorlint
+    - forcetypeassert
+    - gosec
+    - noctx
+    - rowserrcheck
+    - sqlclosecheck
+    - unparam
   settings:
     errcheck:
       # Deferred cleanup of read-only handles and best-effort removal of temp
@@ -35,6 +51,19 @@ linters:
         - fmt.Fprint
         - fmt.Fprintf
         - fmt.Fprintln
+    gosec:
+      # High-signal security checks only (TLS verification, hardcoded secrets,
+      # Slowloris/HTTP server timeouts, unsafe crypto/TLS versions).
+      includes:
+        - G101
+        - G102
+        - G106
+        - G112
+        - G402
+        - G403
+        - G404
+        - G501
+        - G505
     staticcheck:
       checks:
         # golangci-lint's default set, spelled out so the exclusions below read clearly.
@@ -50,3 +79,25 @@ linters:
         # Pure-style quick fixes.
         - -QF1001
         - -QF1008
+  exclusions:
+    rules:
+      # Tests intentionally use math/rand, loose HTTP helpers, and dummy secrets.
+      - path: _test\.go
+        linters:
+          - gosec
+          - forcetypeassert
+          - noctx
+          - unparam
+          - bodyclose
+          - errorlint
+      # Test harness / oracle code is not shipped in the production binary.
+      - path: ^testmachine/
+        linters:
+          - gosec
+          - forcetypeassert
+          - noctx
+          - unparam
+          - bodyclose
+          - errorlint
+          - sqlclosecheck
+          - rowserrcheck

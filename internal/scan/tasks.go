@@ -62,7 +62,10 @@ func (s *Scanner) finishScanTask(task events.Task, res Result, err error) {
 }
 
 func withResults(t events.Task, results scanResults) events.Task {
-	data := t.Data.(scanTaskData) // only scan tasks reach here
+	data, ok := t.Data.(scanTaskData)
+	if !ok {
+		return t
+	}
 	data.ScanResults = &results
 	t.Data = data
 	return t

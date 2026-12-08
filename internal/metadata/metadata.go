@@ -179,7 +179,7 @@ func (h *Handler) SearchBooks(ctx context.Context, q BookQuery) []BookResult {
 // and sanitizes built-in descriptions.
 func (h *Handler) searchBookOnce(ctx context.Context, q BookQuery) ([]BookResult, error) {
 	if isCustom(q.Provider) {
-		return h.searchCustom(ctx, q.Provider, "book", q)
+		return h.searchCustom(ctx, q.Provider, q)
 	}
 	if q.Title == "" {
 		return nil, nil

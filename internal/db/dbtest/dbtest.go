@@ -67,7 +67,11 @@ type countingConn struct {
 
 func (c countingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.count.Add(1)
-	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	q, ok := c.Conn.(driver.QueryerContext)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	return q.QueryContext(ctx, query, args)
 }
 
 // Fixture returns a copy of the database that the upstream v2.37.2 server

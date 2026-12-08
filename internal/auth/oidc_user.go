@@ -24,9 +24,11 @@ func (c claimSet) text(key string) string {
 	return value
 }
 
-// flag is a boolean claim and whether it is present as one.
-func (c claimSet) flag(key string) (value, present bool) {
-	return value, json.Unmarshal(c[key], &value) == nil
+// flag is a boolean claim; absent or non-boolean claims read as false.
+func (c claimSet) flag(key string) bool {
+	var value bool
+	_ = json.Unmarshal(c[key], &value) // absent or non-boolean claims are false
+	return value
 }
 
 // advancedPerms is the advanced-permissions claim (OidcAuthStrategy.js); any
@@ -115,7 +117,7 @@ func (s *Service) matchOIDCUser(ctx context.Context, server settings.Server, cla
 		if email == "" {
 			return user, errors.New("No email in userinfo")
 		}
-		if verified, _ := claims.flag("email_verified"); !verified {
+		if !claims.flag("email_verified") {
 			return user, errors.New("Email not verified")
 		}
 		err := s.db.Get(ctx, &user, `SELECT * FROM users WHERE lower(email) = ? LIMIT 1`, strings.ToLower(email))
@@ -163,7 +165,7 @@ func (s *Service) registerOIDCUser(ctx context.Context, claims claimSet, sub str
 	}
 	in := NewUser{Username: username, Type: "user", Active: true, OIDCSub: sub}
 	if address := claims.text("email"); address != "" {
-		if verified, _ := claims.flag("email_verified"); verified {
+		if claims.flag("email_verified") {
 			in.Email = &address
 		}
 	}

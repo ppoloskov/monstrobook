@@ -58,7 +58,7 @@ var errCustomNotFound = errors.New("Custom provider not found for the given id")
 // non-2xx answer is an empty result; a body without a matches array is an
 // error. The URL is admin-set, so the request goes through the SSRF-guarded
 // client.
-func (h *Handler) searchCustom(ctx context.Context, provider, mediaType string, q BookQuery) ([]BookResult, error) {
+func (h *Handler) searchCustom(ctx context.Context, provider string, q BookQuery) ([]BookResult, error) {
 	var row db.CustomMetadataProvider
 	err := h.d.Get(ctx, &row, `SELECT * FROM customMetadataProviders WHERE id = ?`, strings.TrimPrefix(provider, customPrefix))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -67,7 +67,7 @@ func (h *Handler) searchCustom(ctx context.Context, provider, mediaType string, 
 	if err != nil {
 		return nil, fmt.Errorf("load custom provider: %w", err)
 	}
-	query := url.Values{"mediaType": {mediaType}, "query": {q.Title}}
+	query := url.Values{"mediaType": {"book"}, "query": {q.Title}}
 	if q.Author != "" {
 		query.Set("author", q.Author)
 	}

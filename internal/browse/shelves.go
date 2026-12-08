@@ -134,13 +134,13 @@ func (e *shelfEnv) load(ids []string, opt item.Options) ([]item.Item, error) {
 }
 
 // items loads and renders ids as minified rows with the includes in want.
-func (e *shelfEnv) items(ids []string, want itemExtras) ([]item.Item, []item.Minified, error) {
+func (e *shelfEnv) items(ids []string, want itemExtras) ([]item.Minified, error) {
 	loaded, err := e.load(ids, item.Options{Minified: true})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	rows := minify(loaded, e.prefixes)
-	return loaded, rows, e.h.attach(e.ctx, e.s.User.ID, want, loaded, rows)
+	return rows, e.h.attach(e.ctx, e.s.User.ID, want, loaded, rows)
 }
 
 // itemShelf is a shelf of the items query selects.
@@ -149,7 +149,7 @@ func (e *shelfEnv) itemShelf(want itemExtras, query string, args ...any) (any, i
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	_, rows, err := e.items(ids, want)
+	rows, err := e.items(ids, want)
 	return rows, len(rows), total, err
 }
 
@@ -162,7 +162,7 @@ func (e *shelfEnv) progressRows(where string) ([]item.Minified, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	_, rows, err := e.items(ids, e.extras)
+	rows, err := e.items(ids, e.extras)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -285,7 +285,7 @@ func (e *shelfEnv) continueSeries() (any, int, int, error) {
 			chosen = append(chosen, item.SeriesRef{ID: s.ID, Name: db.Val(s.Name), Sequence: candidates[i].Sequence})
 		}
 	}
-	_, rows, err := e.items(ids, itemExtras{rssFeed: e.extras.rssFeed})
+	rows, err := e.items(ids, itemExtras{rssFeed: e.extras.rssFeed})
 	for i := range rows {
 		updateBookMedia(&rows[i], func(m *item.BookMinified) {
 			// book.series is emptied before minifying, then metadata.series is the continued series.
@@ -407,10 +407,10 @@ func (e *shelfEnv) discover() (any, int, int, error) {
 		return nil, 0, total, nil
 	}
 	for i := range n {
-		j := i + rand.IntN(total-i)
+		j := i + rand.IntN(total-i) //nolint:gosec // non-cryptographic Fisher-Yates shuffle for discover shelf
 		allIDs[i], allIDs[j] = allIDs[j], allIDs[i]
 	}
-	_, rows, err := e.items(allIDs[:n], itemExtras{rssFeed: e.extras.rssFeed})
+	rows, err := e.items(allIDs[:n], itemExtras{rssFeed: e.extras.rssFeed})
 	return rows, len(rows), total, err
 }
 
@@ -497,7 +497,7 @@ func (e *shelfEnv) recentPodcasts() (any, int, int, error) {
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	_, rows, err := e.items(ids, e.extras)
+	rows, err := e.items(ids, e.extras)
 	for i := range rows {
 		if media, ok := rows[i].Media.(item.PodcastMinified); ok && media.Size == 0 {
 			media.Size = db.Val(rows[i].Size)

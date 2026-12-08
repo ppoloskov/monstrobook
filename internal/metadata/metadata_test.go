@@ -228,20 +228,20 @@ func TestCustomSearchMalformedIsAnError(t *testing.T) {
 			defer remote.Close()
 			hn := newHarness(t)
 			insertCustom(t, hn.h.d, "m1", "M", "book", remote.URL, "")
-			if results, err := hn.h.searchCustom(context.Background(), "custom-m1", "book", BookQuery{Title: "t"}); err == nil {
+			if results, err := hn.h.searchCustom(context.Background(), "custom-m1", BookQuery{Title: "t"}); err == nil {
 				t.Fatalf("malformed response %q accepted: %#v", body, results)
 			}
 		})
 	}
 	hn := newHarness(t)
-	if _, err := hn.h.searchCustom(context.Background(), "custom-nope", "book", BookQuery{Title: "t"}); err == nil {
+	if _, err := hn.h.searchCustom(context.Background(), "custom-nope", BookQuery{Title: "t"}); err == nil {
 		t.Fatal("unknown provider accepted")
 	}
 }
 
 func TestCustomSearchSendsQueryAndAuthorization(t *testing.T) {
 	hn := newHarness(t)
-	results, err := hn.h.searchCustom(context.Background(), "custom-c1", "book", BookQuery{Title: "The Book", Author: "A Writer", ISBN: "123"})
+	results, err := hn.h.searchCustom(context.Background(), "custom-c1", BookQuery{Title: "The Book", Author: "A Writer", ISBN: "123"})
 	if err != nil || len(results) != 3 {
 		t.Fatalf("results = %d, err = %v", len(results), err)
 	}
@@ -251,7 +251,7 @@ func TestCustomSearchSendsQueryAndAuthorization(t *testing.T) {
 	}
 	// Without the Authorization header the fake answers 401: no matches.
 	insertCustom(t, hn.h.d, "c3", "NoAuth", "book", hn.fake.URL+"/custom", "")
-	if results, err := hn.h.searchCustom(context.Background(), "custom-c3", "book", BookQuery{Title: "t"}); err != nil || len(results) != 0 {
+	if results, err := hn.h.searchCustom(context.Background(), "custom-c3", BookQuery{Title: "t"}); err != nil || len(results) != 0 {
 		t.Fatalf("unauthorized provider: %d results, err %v", len(results), err)
 	}
 }
@@ -265,7 +265,7 @@ func TestCustomProvidersAreSSRFGuarded(t *testing.T) {
 	fake := newFake(t)
 	h := New(dbtest.New(t), nil)
 	insertCustom(t, h.d, "c1", "Local", "book", fake.URL+"/custom", "Bearer secret")
-	results, err := h.searchCustom(context.Background(), "custom-c1", "book", BookQuery{Title: "t"})
+	results, err := h.searchCustom(context.Background(), "custom-c1", BookQuery{Title: "t"})
 	if err != nil || len(results) != 0 {
 		t.Fatalf("results = %d, err = %v; want an empty answer", len(results), err)
 	}

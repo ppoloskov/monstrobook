@@ -241,7 +241,9 @@ type column struct {
 // columnsOf lists the db-tagged fields of struct type t in declaration order.
 func (d *DB) columnsOf(t reflect.Type) []column {
 	if cached, ok := d.cols.Load(t); ok {
-		return cached.([]column)
+		if cols, ok := cached.([]column); ok {
+			return cols
+		}
 	}
 	var cols []column
 	for i := range t.NumField() {
