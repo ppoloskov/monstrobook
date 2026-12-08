@@ -1,0 +1,75 @@
+name: Release Binaries (Linux & Darwin)
+
+# Triggered on v* tags. Verifies via the Twin-Server Differential Oracle, then
+# builds stripped CGO_ENABLED=0 static binaries for Linux and macOS (amd64 &
+# arm64) and publishes a GitHub Release with SHA-256 checksums.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Unified replacement verification
+    uses: ./.github/workflows/go-backend.yml
+
+  release:
+    name: Build & publish release binaries
+    needs: [verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build stripped binaries for Linux and Darwin
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          nix develop --command bash -euo pipefail -c '
+            VERSION="${TAG#v}"
+            SHORT_SHA="${COMMIT:0:7}"
+            LDFLAGS="-s -w -X monstrobook/internal/version.Monstrobook=${VERSION} -X main.buildCommit=${SHORT_SHA}"
+
+            mkdir -p dist/release
+            for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+              GOOS="${target%/*}"
+              GOARCH="${target#*/}"
+              STAGE="dist/stage-${GOOS}-${GOARCH}"
+              mkdir -p "${STAGE}"
+              echo "Building ${GOOS}/${GOARCH} (v${VERSION}, ${SHORT_SHA})..."
+              GOOS="${GOOS}" GOARCH="${GOARCH}" CGO_ENABLED=0 \
+                go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE}/monstrobook" ./cmd/monstrobook
+              cp LICENSE README.md "${STAGE}/"
+              tar -C "${STAGE}" -czf "dist/release/monstrobook_${VERSION}_${GOOS}_${GOARCH}.tar.gz" \
+                monstrobook LICENSE README.md
+            done
+
+            (cd dist/release && sha256sum *.tar.gz > checksums.txt)
+            ls -lh dist/release
+            cat dist/release/checksums.txt
+          '
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/release/* --clobber
+          else
+            gh release create "${TAG}" dist/release/* \
+              --title "Monstrobook ${TAG}" \
+              --generate-notes
+          fi

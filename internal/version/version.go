@@ -3,7 +3,8 @@
 package version
 
 // Monstrobook is the release version of this Go server implementation.
-const Monstrobook = "0.1.0"
+// Overridden at link time via -ldflags "-X monstrobook/internal/version.Monstrobook=..."
+var Monstrobook = "0.1.0"
 
 // Server is the upstream Audiobookshelf version reported to clients, stored in
 // lastScanVersion, checked against migrationsMeta, and written into backups and

@@ -1,15 +1,14 @@
 # Agent guide: Monstrobook
 
 Read [ARCHITECTURE.md](ARCHITECTURE.md) first: the two contracts, the design
-rules, the packages, the foundation APIs, and the conventions. Then
-[handover.md](handover.md) (current state and open follow-ups) and
+rules, the packages, the foundation APIs, and the conventions. Then read
 [ROADMAP.md](ROADMAP.md) (what is next).
 
 North Star: simple, clear, fast Go (`monstrobook`) replacing TypeScript
-Audiobookshelf v2.37.2, with fixed persisted data/rollback and real-client
+Audiobookshelf v2.38.0, with fixed persisted data/rollback and real-client
 protocols. All development is on `master`; do not create development branches.
-Keep [README.md](README.md), [AGENTS.md](AGENTS.md), [ROADMAP.md](ROADMAP.md),
-and [handover.md](handover.md) current with each accepted packet.
+Keep [README.md](README.md), [AGENTS.md](AGENTS.md), and [ROADMAP.md](ROADMAP.md)
+current with each accepted packet.
 
 ## Verification & Roles
 
