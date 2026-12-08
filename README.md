@@ -122,11 +122,19 @@ unchanged, and can be reopened by the upstream TypeScript server at any time.
 
 ### Prebuilt Binaries (Linux & macOS)
 
-Tagged releases publish stripped, static `CGO_ENABLED=0` binaries for
+Tagged releases publish standalone, stripped `CGO_ENABLED=0` binaries for
 `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64` on
-[GitHub Releases](https://github.com/ppoloskov/monstrobook/releases). Point a
-standalone binary at an upstream web-client `dist` directory via
-`ABS_GO_CLIENT_PATH`.
+[GitHub Releases](https://github.com/ppoloskov/monstrobook/releases) with the
+official Audiobookshelf **v2.38.0** web UI embedded (`-tags embedui`) — just
+download and run `./monstrobook` (check `./monstrobook --version`, or override
+the web UI directory at runtime with `ABS_GO_CLIENT_PATH`).
+
+On macOS, release binaries are unsigned; if Gatekeeper blocks execution, clear
+the quarantine attribute once:
+
+```sh
+xattr -d com.apple.quarantine ./monstrobook
+```
 
 ### Local Build & Test
 

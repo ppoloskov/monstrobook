@@ -22,6 +22,9 @@ secrets/
 # Local session handover notes.
 handover.md
 
+# Embedded web UI build populated at release time (-tags embedui).
+internal/webui/dist/
+
 # Local compiled server binaries.
 /monstrobook
 /audiobookshelf-go

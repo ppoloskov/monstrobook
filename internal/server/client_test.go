@@ -1,54 +1,64 @@
 package server
 
 import (
-	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"testing/fstest"
+
+	"monstrobook/internal/webui"
 )
 
-func TestClientProxyHandler(t *testing.T) {
-	var gotPath, gotQuery, gotHost string
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		gotQuery = r.URL.RawQuery
-		gotHost = r.Host
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "next-ui")
-	}))
-	defer backend.Close()
+func TestClientHandlerFallbackAndOverride(t *testing.T) {
+	orig := webui.FS
+	t.Cleanup(func() { webui.FS = orig })
 
-	h := clientProxyHandler(backend.URL, "")
-	req := httptest.NewRequest(http.MethodGet, "http://example.test/library/abc?sort=title", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Body.String() != "next-ui" {
-		t.Fatalf("status=%d body=%q, want 200 next-ui", rec.Code, rec.Body.String())
-	}
-	if gotPath != "/library/abc" || gotQuery != "sort=title" || gotHost != "example.test" {
-		t.Errorf("forwarded path=%q query=%q host=%q", gotPath, gotQuery, gotHost)
+	webui.FS = fstest.MapFS{
+		"index.html": {Data: []byte("<html>embedded</html>")},
+		"app.js":     {Data: []byte("console.log('embedded')")},
 	}
 
-	hBase := clientProxyHandler(backend.URL, "/abs")
+	// Nonexistent disk root falls back to embedded UI.
+	h := clientHandler(filepath.Join(t.TempDir(), "does-not-exist"))
+
 	for _, tc := range []struct {
-		in   string
-		want string
+		path string
+		want int
+		body string
 	}{
-		{"/", "/abs"},
-		{"/login", "/abs/login"},
+		{"/", http.StatusOK, "<html>embedded</html>"},
+		{"/library/abc", http.StatusOK, "<html>embedded</html>"},
+		{"/app.js", http.StatusOK, "console.log('embedded')"},
+		{"/missing.js", http.StatusNotFound, ""},
 	} {
-		rec = httptest.NewRecorder()
-		hBase.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.test"+tc.in, nil))
-		if rec.Code != http.StatusOK || gotPath != tc.want {
-			t.Errorf("in=%q: status=%d gotPath=%q, want %q", tc.in, rec.Code, gotPath, tc.want)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("GET %s: status %d, want %d", tc.path, rec.Code, tc.want)
+		}
+		if tc.body != "" && rec.Body.String() != tc.body {
+			t.Fatalf("GET %s: body %q, want %q", tc.path, rec.Body.String(), tc.body)
 		}
 	}
 
-	// Closed backend returns 502 without leaking internal error detail.
-	backend.Close()
+	// Existing disk directory overrides embedded UI.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>disk</html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	clientHandler(dir).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "<html>disk</html>" {
+		t.Fatalf("disk override: status %d body %q", rec.Code, rec.Body.String())
+	}
+
+	// Nil embedded FS + nonexistent root serves 404.
+	webui.FS = nil
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.test/", nil))
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("closed backend status=%d, want 502", rec.Code)
+	clientHandler("").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("empty clientHandler: status %d, want 404", rec.Code)
 	}
 }

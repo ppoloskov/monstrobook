@@ -10,6 +10,8 @@ import (
 	"os"
 	"path"
 	"strings"
+
+	"monstrobook/internal/webui"
 )
 
 // clientProxyHandler forwards unmatched UI requests to an upstream web client
@@ -42,15 +44,29 @@ func clientProxyHandler(targetURL, basePath string) http.Handler {
 	return proxy
 }
 
-// clientHandler serves the web client from root. The client is a Nuxt SPA
-// (ssr false, target static) whose router renders its own 404 page, so any
-// GET that is not a file and does not look like an asset (no extension) gets
-// index.html. A missing asset is a plain 404. Directories are never listed.
+// clientHandler serves the web client from root when that directory exists on
+// disk, falling back to the embedded web UI (when built with -tags embedui).
+// The client is a Nuxt SPA (ssr false, target static) whose router renders its
+// own 404 page, so any GET that is not a file and does not look like an asset
+// (no extension) gets index.html. A missing asset is a plain 404. Directories
+// are never listed.
 func clientHandler(root string) http.Handler {
-	if root == "" {
+	var files fs.FS
+	if root != "" {
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			files = os.DirFS(root)
+		}
+	}
+	if files == nil {
+		files = webui.FS
+	}
+	return clientHandlerFS(files)
+}
+
+func clientHandlerFS(files fs.FS) http.Handler {
+	if files == nil {
 		return http.NotFoundHandler()
 	}
-	files := os.DirFS(root)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.NotFound(w, r)

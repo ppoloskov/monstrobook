@@ -1,14 +1,12 @@
 name: Build and Push Go Docker Image
 
-# Builds ghcr.io/<owner>/monstrobook: the official v2.37.2 web client served by
+# Builds ghcr.io/<owner>/monstrobook: the official v2.38.0 web client served by
 # the Monstrobook Go server (see Dockerfile). Pull requests build the image
-# without pushing.
+# without pushing. Tagged v* releases are built by release.yml.
 
 on:
   push:
     branches: [master]
-    tags:
-      - 'v*'
     paths:
       - 'Dockerfile'
       - 'go.mod'

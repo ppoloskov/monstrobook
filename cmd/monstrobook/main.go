@@ -20,6 +20,7 @@ import (
 	"monstrobook/internal/server"
 	"monstrobook/internal/settings"
 	"monstrobook/internal/version"
+	"monstrobook/internal/webui"
 )
 
 // fatal logs at FATAL (console, daily log and crash log) and exits, the way
@@ -36,6 +37,12 @@ func fatal(format string, args ...any) {
 var buildCommit = "dev"
 
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "-v") {
+		fmt.Printf("monstrobook v%s (build %s; Audiobookshelf v%s compat; embedded-ui=%t)\n",
+			version.Monstrobook, buildCommit, version.Server, webui.FS != nil)
+		return
+	}
+
 	// The stdlib log package (INFO) and new code log through the handler.
 	slog.SetDefault(slog.New(logging.Default()))
 
