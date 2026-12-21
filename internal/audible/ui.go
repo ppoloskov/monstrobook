@@ -1,0 +1,190 @@
+package audible
+
+import (
+	"html"
+	"net/http"
+	"strings"
+
+	"monstrobook/internal/httpx"
+)
+
+func (h *Handler) page(w http.ResponseWriter, r *http.Request) error {
+	base := html.EscapeString(strings.TrimRight(h.basePath, "/"))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, err := w.Write([]byte(strings.ReplaceAll(settingsPage, "{{BASE}}", base)))
+	if err != nil {
+		return httpx.Internal("Unable to write Audible settings page", err)
+	}
+	return nil
+}
+
+const settingsPage = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Audible sync · Monstrobook</title>
+  <style>
+    :root { color-scheme: dark; font-family: ui-sans-serif, system-ui, sans-serif; }
+    body { margin: 0; background: #1c1917; color: #f5f5f4; }
+    main { max-width: 42rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+    h1 { font-size: 1.5rem; margin: 0 0 .5rem; }
+    p, li { line-height: 1.5; color: #d6d3d1; }
+    a { color: #fdba74; }
+    label { display: block; margin: .85rem 0 .35rem; font-weight: 600; }
+    input, select, textarea, button { font: inherit; }
+    input, select, textarea { width: 100%; box-sizing: border-box; padding: .55rem .7rem; border-radius: .4rem; border: 1px solid #44403c; background: #292524; color: inherit; }
+    textarea { min-height: 5.5rem; }
+    button { margin-top: 1rem; margin-right: .5rem; padding: .55rem .9rem; border: 0; border-radius: .4rem; background: #ea580c; color: white; cursor: pointer; }
+    button.secondary { background: #44403c; }
+    button:disabled { opacity: .55; cursor: default; }
+    .card { background: #292524; border: 1px solid #44403c; border-radius: .75rem; padding: 1rem 1.1rem; margin-top: 1.25rem; }
+    .muted { color: #a8a29e; font-size: .92rem; }
+    .error { color: #fca5a5; }
+    .ok { color: #86efac; }
+    .row { display: flex; gap: .75rem; align-items: center; }
+    .row input[type=checkbox] { width: auto; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Audible listening progress</h1>
+  <p class="muted">Connect your Audible account, then keep Monstrobook and Audible positions in sync. Newest timestamp wins, with a 5 second deadband.</p>
+  <p id="auth" class="error" hidden>Sign in to Monstrobook first, then reopen this page. The official web UI stores the session in <code>localStorage.token</code>.</p>
+  <div id="app" hidden>
+    <div class="card">
+      <div id="summary" class="muted">Loading…</div>
+    </div>
+    <div class="card" id="connectCard">
+      <label for="marketplace">Marketplace</label>
+      <select id="marketplace"></select>
+      <button id="start">Start Audible login</button>
+      <p class="muted">Opens Amazon in a new tab. After you sign in, the browser lands on a “page not found” URL. Copy that full URL and paste it below.</p>
+      <label for="redirect">Redirect URL</label>
+      <textarea id="redirect" placeholder="https://www.amazon.com/ap/maplanding?...openid.oa2.authorization_code=..."></textarea>
+      <button id="finish">Finish connecting</button>
+    </div>
+    <div class="card" id="settingsCard" hidden>
+      <div class="row">
+        <input id="enabled" type="checkbox">
+        <label for="enabled" style="margin:0">Automatic sync enabled</label>
+      </div>
+      <label for="interval">Automatic sync frequency</label>
+      <select id="interval">
+        <option value="15">Every 15 minutes</option>
+        <option value="30">Every 30 minutes</option>
+        <option value="60">Every hour</option>
+        <option value="360">Every 6 hours</option>
+        <option value="720">Every 12 hours</option>
+        <option value="1440">Every 24 hours</option>
+        <option value="custom">Custom interval</option>
+      </select>
+      <div id="customWrap" hidden>
+        <label for="custom">Custom interval (minutes)</label>
+        <input id="custom" type="number" min="5" max="10080" value="60">
+      </div>
+      <button id="save">Save settings</button>
+      <button id="sync" class="secondary">Sync now</button>
+      <button id="disconnect" class="secondary">Disconnect Audible</button>
+    </div>
+    <p id="msg" class="muted"></p>
+  </div>
+</main>
+<script>
+const BASE = "{{BASE}}";
+const token = () => localStorage.getItem("token");
+const $ = (id) => document.getElementById(id);
+const msg = (text, cls) => { $("msg").textContent = text || ""; $("msg").className = cls || "muted"; };
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ "Authorization": "Bearer " + token() }, opts.headers || {});
+  if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+  let res = await fetch(BASE + path, Object.assign({}, opts, { headers, credentials: "include" }));
+  if (res.status === 401) {
+    const refreshed = await fetch(BASE + "/auth/refresh", { method: "POST", credentials: "include" });
+    if (refreshed.ok) {
+      const body = await refreshed.json();
+      const next = body.user && body.user.accessToken || body.accessToken;
+      if (next) localStorage.setItem("token", next);
+      headers.Authorization = "Bearer " + token();
+      res = await fetch(BASE + path, Object.assign({}, opts, { headers, credentials: "include" }));
+    }
+  }
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!res.ok) throw new Error(typeof data === "string" ? data : (res.status + " " + res.statusText));
+  return data;
+}
+
+function intervalValue() {
+  return $("interval").value === "custom" ? Number($("custom").value) : Number($("interval").value);
+}
+
+function fill(status) {
+  $("marketplace").innerHTML = (status.marketplaces || []).map(m => '<option value="' + m.code + '">' + m.code.toUpperCase() + " · amazon." + m.domain + "</option>").join("");
+  if (status.marketplace) $("marketplace").value = status.marketplace;
+  $("connectCard").hidden = !!status.connected;
+  $("settingsCard").hidden = !status.connected;
+  $("enabled").checked = !!status.enabled;
+  const presets = ["15","30","60","360","720","1440"];
+  if (presets.includes(String(status.intervalMinutes))) {
+    $("interval").value = String(status.intervalMinutes);
+    $("customWrap").hidden = true;
+  } else {
+    $("interval").value = "custom";
+    $("custom").value = status.intervalMinutes || 60;
+    $("customWrap").hidden = false;
+  }
+  const last = status.lastSyncAt ? new Date(status.lastSyncAt).toLocaleString() : "never";
+  const result = status.lastResult ? ("pulled " + status.lastResult.pulled + ", pushed " + status.lastResult.pushed + ", skipped " + status.lastResult.skipped + ", unmatched " + status.lastResult.unmatched + ", failed " + status.lastResult.failed + (status.lastResult.error ? " · " + status.lastResult.error : "")) : "no sync yet";
+  $("summary").textContent = status.connected
+    ? ("Connected to Audible " + status.marketplace.toUpperCase() + " · automatic sync " + (status.enabled ? "on" : "off") + " · every " + status.intervalMinutes + " min · last sync " + last + " · " + result)
+    : "Not connected.";
+}
+
+async function load() {
+  if (!token()) { $("auth").hidden = false; return; }
+  $("app").hidden = false;
+  fill(await api("/api/me/audible"));
+}
+
+$("interval").onchange = () => { $("customWrap").hidden = $("interval").value !== "custom"; };
+$("start").onclick = async () => {
+  try {
+    const started = await api("/api/me/audible/connect", { method: "POST", body: JSON.stringify({ marketplace: $("marketplace").value }) });
+    window.open(started.loginUrl, "_blank", "noopener");
+    msg("Amazon login opened. Paste the final redirect URL after signing in.", "ok");
+  } catch (err) { msg(err.message, "error"); }
+};
+$("finish").onclick = async () => {
+  try {
+    fill(await api("/api/me/audible/complete", { method: "POST", body: JSON.stringify({ redirectUrl: $("redirect").value }) }));
+    msg("Audible connected.", "ok");
+  } catch (err) { msg(err.message, "error"); }
+};
+$("save").onclick = async () => {
+  try {
+    fill(await api("/api/me/audible", { method: "PATCH", body: JSON.stringify({ enabled: $("enabled").checked, intervalMinutes: intervalValue() }) }));
+    msg("Settings saved.", "ok");
+  } catch (err) { msg(err.message, "error"); }
+};
+$("sync").onclick = async () => {
+  try {
+    const result = await api("/api/me/audible/sync", { method: "POST" });
+    fill(await api("/api/me/audible"));
+    msg("Sync finished: pulled " + result.pulled + ", pushed " + result.pushed + ".", "ok");
+  } catch (err) { msg(err.message, "error"); }
+};
+$("disconnect").onclick = async () => {
+  try {
+    fill(await api("/api/me/audible", { method: "DELETE" }));
+    msg("Audible disconnected.", "ok");
+  } catch (err) { msg(err.message, "error"); }
+};
+load().catch(err => msg(err.message, "error"));
+</script>
+</body>
+</html>
+`
