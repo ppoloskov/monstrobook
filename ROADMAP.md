@@ -9,7 +9,8 @@ outbound stubs, and bidirectional TS↔Go rollback).
 
 - [x] **Native Audible progress sync** (`internal/audible/`): per-user Amazon
       OAuth2 PKCE login and device registration, encrypted sidecar credentials,
-      two-way ASIN progress sync, and a standalone `/audible` settings page.
+      real-time per-book sync on open/play/close, optional scheduled library
+      sweep (off by default), and a standalone `/audible` settings page.
       See [docs/AUDIBLE.md](docs/AUDIBLE.md).
 
 ## Planned Features

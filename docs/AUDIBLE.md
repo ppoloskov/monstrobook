@@ -26,9 +26,38 @@ and calls the authenticated `/api/me/audible` routes.
 4. Paste that full redirect URL back into the page. Monstrobook exchanges the
    code, registers the device, and stores the credentials.
 
-Disconnecting removes the stored link and best-effort deregisters the device.
+The first successful connect runs one full-library sync in the background so
+existing Audible positions can land in Monstrobook. Disconnecting removes the
+stored link and best-effort deregisters the device.
 
-## Sync rules
+## Real-time per-book sync
+
+**Audible sync enabled** governs event-driven sync for one book at a time:
+
+- Opening a book (`GET /api/items/{id}` or `GET /api/me/progress/{id}`) or
+  starting playback (`POST /api/items/{id}/play`) pulls that title from
+  Audible. Newest timestamp wins. Play waits for the pull so the session
+  starts at the fresh position.
+- The same user/item is not pulled again for 45 seconds, so UI refreshes do
+  not spam Audible.
+- While a session is playing, `POST /api/session/{id}/sync` queues a push of
+  that title. Pushes are throttled to once every 3 minutes per user/item.
+- Session close, idle reap, offline local-session upload, and
+  `PATCH /api/me/progress/{id}` flush promptly when the position moved by at
+  least 5 seconds since the last Audible sync.
+- Push calls run in the background and do not delay playback responses.
+
+## Scheduled full-library sweep
+
+The sweep is separate from real-time sync and **defaults to Off** for newly
+connected accounts. Turn it on only if you start brand-new books in the
+Audible app and want them to appear in Continue Listening before you open
+them in Monstrobook. Frequencies: Off, Daily (24h), 12h, 6h, 1h, 30m, 15m, or
+a custom interval from 5 minutes to 7 days.
+
+**Sync Now** still runs an on-demand full-library sync.
+
+## Matching and conflict rules
 
 - Books match Audible by `books.asin`. If that value is blank, Monstrobook
   looks for a `[B00…]` / 10-character ASIN tag in the item `relPath` or `path`.
@@ -42,16 +71,13 @@ Disconnecting removes the stored link and best-effort deregisters the device.
 - Access tokens refresh automatically through `POST /auth/token` and the new
   tokens are saved.
 
-Each user can enable or disable automatic sync and set the interval in
-minutes (presets 15, 30, 60, 360, 720, 1440, or a custom value from 5 minutes
-to 7 days). **Sync now** runs immediately even when automatic sync is off.
-
 ## Storage and rollback
 
 Audible credentials, pending logins, ACR cache, and per-user settings live in
 `{CONFIG_PATH}/audible.sqlite`, encrypted with AES-256-GCM using a key derived
 from the server token secret. The Audiobookshelf `absdatabase.sqlite` schema
-is unchanged, so TypeScript rollback still opens the library database.
+is unchanged, so TypeScript rollback still opens the library database. Opening
+an older sidecar file keeps existing `interval_minutes` values.
 
 Tokens are never written to logs or returned by the status API.
 
@@ -61,10 +87,10 @@ All `/api/me/audible` routes require the signed-in user.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/me/audible` | Connection, marketplace, enabled flag, interval, last sync, last result |
+| `GET` | `/api/me/audible` | Connection, marketplace, enabled flag, sweep interval (`0` = off), last sync, last result |
 | `POST` | `/api/me/audible/connect` | Start login; body `{ "marketplace": "us" }` |
 | `POST` | `/api/me/audible/complete` | Finish login; body `{ "redirectUrl": "…" }` |
-| `PATCH` | `/api/me/audible` | `{ "enabled": true, "intervalMinutes": 60 }` |
-| `POST` | `/api/me/audible/sync` | Manual sync |
+| `PATCH` | `/api/me/audible` | `{ "enabled": true, "intervalMinutes": 0 }` |
+| `POST` | `/api/me/audible/sync` | Manual full-library sync |
 | `DELETE` | `/api/me/audible` | Disconnect |
 | `GET` | `/audible` | Settings page |

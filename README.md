@@ -17,9 +17,10 @@ replacement with bidirectional SQLite rollback compatibility.
 
 Optional native Audible listening-progress sync is available at `/audible`
 (or `{ROUTER_BASE_PATH}/audible`). Each user can connect an Audible marketplace
-with Amazon's external-browser OAuth flow, then pull and push positions by
-ASIN. Credentials are encrypted in `{CONFIG_PATH}/audible.sqlite`, beside the
-Audiobookshelf database. See [docs/AUDIBLE.md](docs/AUDIBLE.md).
+with Amazon's external-browser OAuth flow. Enabled accounts sync one book at
+open/play/close; the scheduled full-library sweep defaults to off. Credentials
+are encrypted in `{CONFIG_PATH}/audible.sqlite`, beside the Audiobookshelf
+database. See [docs/AUDIBLE.md](docs/AUDIBLE.md).
 
 > **Independent rewrite.** Not affiliated with or endorsed by the upstream
 > Audiobookshelf project. Back up `/config` and `/metadata` before switching.

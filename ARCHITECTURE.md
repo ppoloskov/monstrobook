@@ -84,7 +84,7 @@ server     composition root: builds every domain over one database, middleware c
 browse     item list with filter/sort, shelves, search, series list/detail/PATCH
 library    library CRUD, order, stats, filterdata and people routes, OPML, zip, cleanup
 user       /api/me, users admin, API keys, per-user progress/bookmark/stats routes
-audible    per-user Audible login, encrypted sidecar credentials, two-way progress sync
+audible    per-user Audible login, encrypted sidecar credentials, per-book and library progress sync
 
 author     author routes: detail, rename, merge, delete, match, image
 list       collections and playlists

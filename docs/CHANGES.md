@@ -10,9 +10,11 @@ rewrite (`git log 7051b3e5..HEAD`).
 ## Audible sync
 
 - Each user can connect an Audible marketplace and sync listening progress
-  both ways. Settings live at `/audible`; credentials are encrypted in
-  `{CONFIG_PATH}/audible.sqlite`. The Audiobookshelf schema and official web
-  UI are unchanged. See [AUDIBLE.md](AUDIBLE.md).
+  both ways. Open/play pulls one book; playback and close push that book.
+  The scheduled full-library sweep defaults to off. Settings live at
+  `/audible`; credentials are encrypted in `{CONFIG_PATH}/audible.sqlite`.
+  The Audiobookshelf schema and official web UI are unchanged. See
+  [AUDIBLE.md](AUDIBLE.md).
 
 ## HTTP edge
 
