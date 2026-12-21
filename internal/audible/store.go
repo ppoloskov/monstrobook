@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   credentials BLOB NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
   interval_minutes INTEGER NOT NULL DEFAULT 0,
+  pull_timeout_seconds INTEGER NOT NULL DEFAULT 3,
   last_sync_at INTEGER,
   last_result TEXT,
   created_at INTEGER NOT NULL,
@@ -59,13 +60,14 @@ func (p pendingLogin) String() string { return "pendingLogin{redacted}" }
 
 // Account is the non-secret view of a user's Audible link.
 type Account struct {
-	UserID          string
-	Marketplace     string
-	Enabled         bool
-	IntervalMinutes int
-	LastSyncAt      int64
-	LastResult      SyncResult
-	Credentials     credentials
+	UserID             string
+	Marketplace        string
+	Enabled            bool
+	IntervalMinutes    int
+	PullTimeoutSeconds int
+	LastSyncAt         int64
+	LastResult         SyncResult
+	Credentials        credentials
 }
 
 // SyncResult is the last completed sync, stored without secrets.
@@ -172,11 +174,15 @@ func (s *store) saveAccount(ctx context.Context, acc Account) error {
 	if acc.Enabled {
 		enabled = 1
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts(user_id, marketplace, credentials, enabled, interval_minutes, last_sync_at, last_result, created_at, updated_at)
-VALUES(?,?,?,?,?,?,?,?,?)
+	timeout := acc.PullTimeoutSeconds
+	if timeout <= 0 {
+		timeout = defaultPullTimeout
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts(user_id, marketplace, credentials, enabled, interval_minutes, pull_timeout_seconds, last_sync_at, last_result, created_at, updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(user_id) DO UPDATE SET marketplace=excluded.marketplace, credentials=excluded.credentials, enabled=excluded.enabled,
-interval_minutes=excluded.interval_minutes, last_sync_at=excluded.last_sync_at, last_result=excluded.last_result, updated_at=excluded.updated_at`,
-		acc.UserID, acc.Marketplace, blob, enabled, acc.IntervalMinutes, nullMillis(acc.LastSyncAt), string(result), now, now)
+interval_minutes=excluded.interval_minutes, pull_timeout_seconds=excluded.pull_timeout_seconds, last_sync_at=excluded.last_sync_at, last_result=excluded.last_result, updated_at=excluded.updated_at`,
+		acc.UserID, acc.Marketplace, blob, enabled, acc.IntervalMinutes, timeout, nullMillis(acc.LastSyncAt), string(result), now, now)
 	return err
 }
 
@@ -186,8 +192,8 @@ func (s *store) loadAccount(ctx context.Context, userID string) (Account, bool, 
 	var enabled int
 	var last sql.NullInt64
 	var result sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT marketplace, credentials, enabled, interval_minutes, last_sync_at, last_result FROM accounts WHERE user_id = ?`, userID).
-		Scan(&acc.Marketplace, &blob, &enabled, &acc.IntervalMinutes, &last, &result)
+	err := s.db.QueryRowContext(ctx, `SELECT marketplace, credentials, enabled, interval_minutes, pull_timeout_seconds, last_sync_at, last_result FROM accounts WHERE user_id = ?`, userID).
+		Scan(&acc.Marketplace, &blob, &enabled, &acc.IntervalMinutes, &acc.PullTimeoutSeconds, &last, &result)
 	if err == sql.ErrNoRows {
 		return Account{}, false, nil
 	}
@@ -203,6 +209,9 @@ func (s *store) loadAccount(ctx context.Context, userID string) (Account, bool, 
 	}
 	acc.UserID = userID
 	acc.Enabled = enabled == 1
+	if acc.PullTimeoutSeconds <= 0 {
+		acc.PullTimeoutSeconds = defaultPullTimeout
+	}
 	if last.Valid {
 		acc.LastSyncAt = last.Int64
 	}
@@ -296,6 +305,11 @@ func migrateStore(db *sql.DB) error {
 	if !have["interval_minutes"] {
 		if _, err := db.Exec(`ALTER TABLE accounts ADD COLUMN interval_minutes INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("migrate audible interval: %w", err)
+		}
+	}
+	if !have["pull_timeout_seconds"] {
+		if _, err := db.Exec(`ALTER TABLE accounts ADD COLUMN pull_timeout_seconds INTEGER NOT NULL DEFAULT 3`); err != nil {
+			return fmt.Errorf("migrate audible pull timeout: %w", err)
 		}
 	}
 	return nil

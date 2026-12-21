@@ -36,13 +36,14 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 
 // Status is the client-visible Audible link state. It never includes tokens.
 type Status struct {
-	Connected       bool          `json:"connected"`
-	Marketplace     string        `json:"marketplace,omitempty"`
-	Enabled         bool          `json:"enabled"`
-	IntervalMinutes int           `json:"intervalMinutes"`
-	LastSyncAt      *int64        `json:"lastSyncAt"`
-	LastResult      *SyncResult   `json:"lastResult,omitempty"`
-	Marketplaces    []Marketplace `json:"marketplaces"`
+	Connected          bool          `json:"connected"`
+	Marketplace        string        `json:"marketplace,omitempty"`
+	Enabled            bool          `json:"enabled"`
+	IntervalMinutes    int           `json:"intervalMinutes"`
+	PullTimeoutSeconds int           `json:"pullTimeoutSeconds"`
+	LastSyncAt         *int64        `json:"lastSyncAt"`
+	LastResult         *SyncResult   `json:"lastResult,omitempty"`
+	Marketplaces       []Marketplace `json:"marketplaces"`
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request, user *auth.Principal) error {
@@ -54,7 +55,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request, user *auth.Prin
 }
 
 func (h *Handler) readStatus(r *http.Request, userID string) (Status, error) {
-	st := Status{Marketplaces: Marketplaces(), IntervalMinutes: defaultInterval}
+	st := Status{Marketplaces: Marketplaces(), IntervalMinutes: defaultInterval, PullTimeoutSeconds: defaultPullTimeout}
 	acc, ok, err := h.store.loadAccount(r.Context(), userID)
 	if err != nil {
 		return Status{}, httpx.Internal("Unable to read Audible settings", err)
@@ -64,6 +65,10 @@ func (h *Handler) readStatus(r *http.Request, userID string) (Status, error) {
 		st.Marketplace = acc.Marketplace
 		st.Enabled = acc.Enabled
 		st.IntervalMinutes = acc.IntervalMinutes
+		st.PullTimeoutSeconds = acc.PullTimeoutSeconds
+		if st.PullTimeoutSeconds <= 0 {
+			st.PullTimeoutSeconds = defaultPullTimeout
+		}
 		if acc.LastSyncAt != 0 {
 			st.LastSyncAt = &acc.LastSyncAt
 		}
@@ -135,7 +140,7 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, user *auth.Pr
 	}
 	acc := Account{
 		UserID: user.ID, Marketplace: market.Code, Enabled: true,
-		IntervalMinutes: defaultInterval, Credentials: cred,
+		IntervalMinutes: defaultInterval, PullTimeoutSeconds: defaultPullTimeout, Credentials: cred,
 	}
 	firstConnect := true
 	if existing, ok, loadErr := h.store.loadAccount(r.Context(), user.ID); loadErr != nil {
@@ -144,6 +149,7 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, user *auth.Pr
 		firstConnect = false
 		acc.Enabled = existing.Enabled
 		acc.IntervalMinutes = existing.IntervalMinutes
+		acc.PullTimeoutSeconds = existing.PullTimeoutSeconds
 		acc.LastSyncAt = existing.LastSyncAt
 		acc.LastResult = existing.LastResult
 	}
@@ -161,8 +167,9 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, user *auth.Pr
 }
 
 type updateRequest struct {
-	Enabled         *bool `json:"enabled"`
-	IntervalMinutes *int  `json:"intervalMinutes"`
+	Enabled            *bool `json:"enabled"`
+	IntervalMinutes    *int  `json:"intervalMinutes"`
+	PullTimeoutSeconds *int  `json:"pullTimeoutSeconds"`
 }
 
 func (h *Handler) update(w http.ResponseWriter, r *http.Request, user *auth.Principal) error {
@@ -186,6 +193,13 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request, user *auth.Prin
 			return httpx.BadRequest(err.Error())
 		}
 		acc.IntervalMinutes = minutes
+	}
+	if req.PullTimeoutSeconds != nil {
+		seconds, err := clampPullTimeout(*req.PullTimeoutSeconds)
+		if err != nil {
+			return httpx.BadRequest(err.Error())
+		}
+		acc.PullTimeoutSeconds = seconds
 	}
 	if err := h.store.saveAccount(r.Context(), acc); err != nil {
 		return httpx.Internal("Unable to save Audible settings", err)
@@ -241,5 +255,5 @@ func (h *Handler) disconnect(w http.ResponseWriter, r *http.Request, user *auth.
 	if err := h.store.deleteAccount(r.Context(), user.ID); err != nil {
 		return httpx.Internal("Unable to disconnect Audible", err)
 	}
-	return httpx.JSON(w, r, Status{Marketplaces: Marketplaces(), IntervalMinutes: defaultInterval})
+	return httpx.JSON(w, r, Status{Marketplaces: Marketplaces(), IntervalMinutes: defaultInterval, PullTimeoutSeconds: defaultPullTimeout})
 }

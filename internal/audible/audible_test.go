@@ -48,6 +48,7 @@ type mockAudible struct {
 	positions     map[string]Position
 	includeACR    bool
 	failLicense   bool
+	delay         time.Duration
 	accessToken   string
 	refreshToken  string
 	privateKeyPEM string
@@ -113,6 +114,12 @@ func (m *mockAudible) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{}`))
 	case r.URL.Path == "/1.0/annotations/lastpositions":
 		m.getHits++
+		delay := m.delay
+		m.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		m.mu.Lock()
 		if r.Header.Get("x-adp-signature") == "" {
 			http.Error(w, "unsigned", http.StatusUnauthorized)
 			return
@@ -303,7 +310,7 @@ func TestConnectCompleteDisconnectAndStatusHidesSecrets(t *testing.T) {
 	}
 	var st Status
 	testassert.NoError(t, json.Unmarshal(status.Body.Bytes(), &st))
-	if !st.Connected || st.Marketplace != "us" || !st.Enabled || st.IntervalMinutes != 0 {
+	if !st.Connected || st.Marketplace != "us" || !st.Enabled || st.IntervalMinutes != 0 || st.PullTimeoutSeconds != 3 {
 		t.Fatalf("status %+v", st)
 	}
 	page := httptest.NewRecorder()
@@ -615,8 +622,50 @@ func TestMigrateExistingSidecar(t *testing.T) {
 	testassert.NoError(t, st.saveAccount(context.Background(), acc))
 	got, ok, err := st.loadAccount(context.Background(), "u1")
 	testassert.NoError(t, err)
-	if !ok || got.IntervalMinutes != 60 {
+	if !ok || got.IntervalMinutes != 60 || got.PullTimeoutSeconds != 3 {
 		t.Fatalf("migrated account %+v", got)
+	}
+}
+
+func TestPullTimeoutSetting(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	patched := r.do(http.MethodPatch, "/api/me/audible", `{"pullTimeoutSeconds":10}`)
+	if patched.Code != 200 {
+		t.Fatalf("patch %d %s", patched.Code, patched.Body.String())
+	}
+	var st Status
+	testassert.NoError(t, json.Unmarshal(patched.Body.Bytes(), &st))
+	if st.PullTimeoutSeconds != 10 {
+		t.Fatalf("timeout %+v", st)
+	}
+	if bad := r.do(http.MethodPatch, "/api/me/audible", `{"pullTimeoutSeconds":0}`); bad.Code != 400 {
+		t.Fatalf("zero timeout status %d", bad.Code)
+	}
+	if bad := r.do(http.MethodPatch, "/api/me/audible", `{"pullTimeoutSeconds":31}`); bad.Code != 400 {
+		t.Fatalf("long timeout status %d", bad.Code)
+	}
+	acc, _, err := r.h.store.loadAccount(context.Background(), rootID)
+	testassert.NoError(t, err)
+	if acc.PullTimeoutSeconds != 10 {
+		t.Fatalf("stored timeout %d", acc.PullTimeoutSeconds)
+	}
+}
+
+func TestPullItemHonorsTimeout(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	patched := r.do(http.MethodPatch, "/api/me/audible", `{"pullTimeoutSeconds":1}`)
+	if patched.Code != 200 {
+		t.Fatalf("patch %d %s", patched.Code, patched.Body.String())
+	}
+	r.mock.mu.Lock()
+	r.mock.delay = 4 * time.Second
+	r.mock.mu.Unlock()
+	start := time.Now()
+	r.h.PullItem(context.Background(), r.user(), novelItem, "")
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("pull waited %s, want about 1s", elapsed)
 	}
 }
 

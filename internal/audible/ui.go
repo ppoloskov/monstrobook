@@ -71,6 +71,9 @@ const settingsPage = `<!doctype html>
         <label for="enabled" style="margin:0">Audible sync enabled</label>
       </div>
       <p class="muted">When enabled, opening or playing a book pulls that title from Audible, and listening in Monstrobook pushes the same title back. Player ticks are throttled; pause, stop, and close flush promptly.</p>
+      <label for="pullTimeout">Open/play pull timeout (seconds)</label>
+      <input id="pullTimeout" type="number" min="1" max="30" value="3">
+      <p class="muted">How long play start waits for Audible before continuing with the local position. Default 3 seconds.</p>
       <label for="interval">Scheduled full-library sweep</label>
       <select id="interval">
         <option value="0">Off (default)</option>
@@ -131,6 +134,7 @@ function fill(status) {
   $("connectCard").hidden = !!status.connected;
   $("settingsCard").hidden = !status.connected;
   $("enabled").checked = !!status.enabled;
+  $("pullTimeout").value = status.pullTimeoutSeconds || 3;
   const presets = ["0","15","30","60","360","720","1440"];
   if (presets.includes(String(status.intervalMinutes))) {
     $("interval").value = String(status.intervalMinutes);
@@ -170,7 +174,7 @@ $("finish").onclick = async () => {
 };
 $("save").onclick = async () => {
   try {
-    fill(await api("/api/me/audible", { method: "PATCH", body: JSON.stringify({ enabled: $("enabled").checked, intervalMinutes: intervalValue() }) }));
+    fill(await api("/api/me/audible", { method: "PATCH", body: JSON.stringify({ enabled: $("enabled").checked, intervalMinutes: intervalValue(), pullTimeoutSeconds: Number($("pullTimeout").value) }) }));
     msg("Settings saved.", "ok");
   } catch (err) { msg(err.message, "error"); }
 };

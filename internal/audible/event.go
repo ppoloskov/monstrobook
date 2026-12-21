@@ -15,9 +15,11 @@ import (
 )
 
 const (
-	pullCooldown = 45 * time.Second
-	pushEvery    = 3 * time.Minute
-	pullTimeout  = 8 * time.Second
+	pullCooldown       = 45 * time.Second
+	pushEvery          = 3 * time.Minute
+	defaultPullTimeout = 3
+	minPullTimeout     = 1
+	maxPullTimeout     = 30
 )
 
 type itemKey struct {
@@ -66,7 +68,7 @@ func (h *Handler) PullItem(ctx context.Context, user *auth.Principal, itemID, ep
 	if !h.claimPull(user.ID, itemID) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, pullTimeout)
+	ctx, cancel := context.WithTimeout(ctx, pullTimeoutOf(acc))
 	defer cancel()
 	if err := h.syncItem(ctx, user, itemID, true); err != nil {
 		slog.Info("audible item pull skipped", "user", user.ID, "item", itemID, "error", err)

@@ -180,6 +180,21 @@ func (h *Handler) notify(ctx context.Context, user *auth.Principal) {
 	h.emit.ToUser(user.ID, "user_updated", view)
 }
 
+func pullTimeoutOf(acc Account) time.Duration {
+	sec := acc.PullTimeoutSeconds
+	if sec <= 0 {
+		sec = defaultPullTimeout
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func clampPullTimeout(seconds int) (int, error) {
+	if seconds < minPullTimeout || seconds > maxPullTimeout {
+		return 0, fmt.Errorf("pullTimeoutSeconds must be between %d and %d", minPullTimeout, maxPullTimeout)
+	}
+	return seconds, nil
+}
+
 func clampInterval(minutes int) (int, error) {
 	if minutes == 0 {
 		return 0, nil

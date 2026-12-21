@@ -38,6 +38,8 @@ stored link and best-effort deregisters the device.
   starting playback (`POST /api/items/{id}/play`) pulls that title from
   Audible. Newest timestamp wins. Play waits for the pull so the session
   starts at the fresh position.
+- Play waits at most the user's pull timeout (default 3 seconds, range 1–30).
+  If Audible is slow, playback continues with the local position.
 - The same user/item is not pulled again for 45 seconds, so UI refreshes do
   not spam Audible.
 - While a session is playing, `POST /api/session/{id}/sync` queues a push of
@@ -77,7 +79,8 @@ Audible credentials, pending logins, ACR cache, and per-user settings live in
 `{CONFIG_PATH}/audible.sqlite`, encrypted with AES-256-GCM using a key derived
 from the server token secret. The Audiobookshelf `absdatabase.sqlite` schema
 is unchanged, so TypeScript rollback still opens the library database. Opening
-an older sidecar file keeps existing `interval_minutes` values.
+an older sidecar file keeps existing `interval_minutes` values and adds
+`pull_timeout_seconds` (default 3) when that column is missing.
 
 Tokens are never written to logs or returned by the status API.
 
@@ -87,10 +90,10 @@ All `/api/me/audible` routes require the signed-in user.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/me/audible` | Connection, marketplace, enabled flag, sweep interval (`0` = off), last sync, last result |
+| `GET` | `/api/me/audible` | Connection, marketplace, enabled flag, sweep interval (`0` = off), pull timeout, last sync, last result |
 | `POST` | `/api/me/audible/connect` | Start login; body `{ "marketplace": "us" }` |
 | `POST` | `/api/me/audible/complete` | Finish login; body `{ "redirectUrl": "…" }` |
-| `PATCH` | `/api/me/audible` | `{ "enabled": true, "intervalMinutes": 0 }` |
+| `PATCH` | `/api/me/audible` | `{ "enabled": true, "intervalMinutes": 0, "pullTimeoutSeconds": 3 }` |
 | `POST` | `/api/me/audible/sync` | Manual full-library sync |
 | `DELETE` | `/api/me/audible` | Disconnect |
 | `GET` | `/audible` | Settings page |
