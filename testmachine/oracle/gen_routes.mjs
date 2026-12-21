@@ -64,13 +64,16 @@ const SOCKET_WRAPPERS = {
   emitter: 0,
   clientEmitter: 1,
   adminEmitter: 0,
+  libraryEmitter: 0,
   libraryItemEmitter: 0,
-  libraryItemsEmitter: 0
+  libraryItemsEmitter: 0,
+  emitEpisodeDownloadEvent: 0,
+  emitTaskEvent: 0
 }
 
 const routePattern = /(?<receiver>(?:this\.)?router)\s*\.\s*(?<method>get|post|put|patch|delete|all)\s*\(/gi
 const socketPattern = /(?<receiver>[\w$.]+)\s*\.\s*(?<method>on|emit)\s*\(/g
-const wrapperPattern = /(?<receiver>SocketAuthority|this)\s*\.\s*(?<method>emitter|clientEmitter|adminEmitter|libraryItemEmitter|libraryItemsEmitter)\s*\(/g
+const wrapperPattern = /(?<receiver>SocketAuthority|this)\s*\.\s*(?<method>emitter|clientEmitter|adminEmitter|libraryEmitter|libraryItemEmitter|libraryItemsEmitter|emitEpisodeDownloadEvent|emitTaskEvent)\s*\(/g
 
 function lineNumber(source, offset) {
   return source.slice(0, offset).split('\n').length

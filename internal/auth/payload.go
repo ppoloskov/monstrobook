@@ -42,7 +42,6 @@ type userView struct {
 	Username                        *string         `json:"username"`
 	Email                           *string         `json:"email"`
 	Type                            *string         `json:"type"`
-	Token                           *string         `json:"token"`
 	MediaProgress                   []progressView  `json:"mediaProgress"`
 	SeriesHideFromContinueListening []string        `json:"seriesHideFromContinueListening"`
 	Bookmarks                       []db.Bookmark   `json:"bookmarks"`
@@ -99,7 +98,7 @@ func newUserView(user db.User, progress []db.MediaProgress) userView {
 		extra = *user.ExtraData.V
 	}
 	view := userView{
-		ID: user.ID, Username: user.Username, Email: user.Email, Type: user.Type, Token: user.Token,
+		ID: user.ID, Username: user.Username, Email: user.Email, Type: user.Type,
 		MediaProgress: []progressView{}, SeriesHideFromContinueListening: extra.SeriesHideFromContinueListening,
 		Bookmarks: user.Bookmarks.V, IsActive: user.IsActive, IsLocked: user.IsLocked, LastSeen: user.LastSeen, CreatedAt: user.CreatedAt,
 		Permissions: permissionsView{perms.Download, perms.Update, perms.Delete, perms.Upload, perms.CreateEreader,

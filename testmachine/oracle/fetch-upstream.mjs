@@ -58,6 +58,9 @@ function main() {
   const markerPath = path.join(targetDir, '.upstream-commit')
   const indexPath = path.join(targetDir, 'index.js')
   const nodeModulesPath = path.join(targetDir, 'node_modules')
+  const fetchClientScriptPath = path.join(targetDir, 'scripts', 'fetch-client-react-runtime.js')
+  const clientReactPkgPath = path.join(targetDir, 'client-react', 'package.json')
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 
   if (
     fs.existsSync(markerPath) &&
@@ -66,6 +69,10 @@ function main() {
   ) {
     const currentCommit = fs.readFileSync(markerPath, 'utf8').trim()
     if (currentCommit === upstream.commit) {
+      if (fs.existsSync(fetchClientScriptPath) && !fs.existsSync(clientReactPkgPath)) {
+        console.log(`[upstream] fetching React client runtime into ${path.join(targetDir, 'client-react')}`)
+        run(npmCmd, ['run', 'fetch-client'], targetDir)
+      }
       console.log(`[upstream] already seeded at ${targetDir} (${upstream.commit.slice(0, 12)})`)
       return
     }
@@ -86,8 +93,11 @@ function main() {
   run('git', ['checkout', '-f', 'FETCH_HEAD'], targetDir)
   fs.writeFileSync(markerPath, `${upstream.commit}\n`, 'utf8')
 
-  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
   run(npmCmd, ['ci', '--no-audit', '--no-fund'], targetDir)
+  if (fs.existsSync(fetchClientScriptPath)) {
+    console.log(`[upstream] fetching React client runtime into ${path.join(targetDir, 'client-react')}`)
+    run(npmCmd, ['run', 'fetch-client'], targetDir)
+  }
   console.log(`[upstream] ready at ${targetDir} (${upstream.version || upstream.commit.slice(0, 12)})`)
 }
 

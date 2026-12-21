@@ -262,7 +262,7 @@ func (s *Service) oidcCallback(w http.ResponseWriter, r *http.Request) error {
 	http.SetCookie(w, &http.Cookie{Name: "openid_id_token", Value: url.QueryEscape(idToken), Path: "/", MaxAge: int(tenYears.Seconds()),
 		HttpOnly: true, Secure: requestSecure(r), SameSite: http.SameSiteLaxMode})
 	s.setRefreshCookie(w, r, refresh)
-	http.Redirect(w, r, callback+"?setToken="+url.QueryEscape(db.Val(user.Token))+"&accessToken="+url.QueryEscape(access), http.StatusFound)
+	http.Redirect(w, r, callback+"?accessToken="+url.QueryEscape(access), http.StatusFound)
 	return nil
 }
 

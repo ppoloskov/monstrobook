@@ -350,7 +350,8 @@ func (h *Handler) createFromOPML(w http.ResponseWriter, r *http.Request) error {
 	}
 	task := events.NewTask(ids.Must(), "opml-import", struct{}{}).
 		Titled("OPML import", "MessageTaskOpmlImport", nil).
-		Described(fmt.Sprintf("Creating podcasts from %d RSS feeds", len(req.Feeds)), "MessageTaskOpmlImportDescription", len(req.Feeds))
+		Described(fmt.Sprintf("Creating podcasts from %d RSS feeds", len(req.Feeds)), "MessageTaskOpmlImportDescription", len(req.Feeds)).
+		ForAdmin()
 	task.ShowSuccess = true
 	h.spawnAfter(func() { h.emit.TaskStarted(task) }, func() { h.importOPML(req, db.Val(folder.Path), task) })
 	return httpx.Status(w, http.StatusOK)
@@ -401,7 +402,7 @@ func (h *Handler) opmlFailure(subject, description, descriptionKey, errText, err
 	h.emit.TaskStarted(events.NewTask(ids.Must(), "opml-import-feed", struct{}{}).
 		Titled("OPML import feed", "MessageTaskOpmlImportFeed", nil).
 		Described(description, descriptionKey, subject).
-		Failed(errText, errKey).Finished())
+		Failed(errText, errKey).Finished().ForAdmin())
 }
 
 // podcastDirName is the folder name of a podcast title, as the web client's

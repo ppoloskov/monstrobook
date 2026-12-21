@@ -1,11 +1,13 @@
 # syntax=docker/dockerfile:1
 #
-# Monstrobook: drop-in Go server implementing the Audiobookshelf v2.39.0
-# protocol & SQLite schema, paired with the official v2.39.0 web client.
-# Same runtime contract as the stock image: PORT=80, /config, /metadata,
-# SOURCE=docker. Existing installs can switch images and keep their volumes.
+# Monstrobook: drop-in Go server implementing the Audiobookshelf v3.0.0
+# protocol & SQLite schema, paired with the lightweight static v2.39.0 Vue
+# web client (compatible with the v3.0.0 backend; see Dockerfile.v3 for the
+# Next.js React UI). Same runtime contract as the stock image: PORT=80,
+# /config, /metadata, SOURCE=docker. Existing installs can switch images and
+# keep their volumes.
 
-### STAGE 0: Official Audiobookshelf web UI (default v2.39.0; override with WEBUI_IMAGE=...:v3) ###
+### STAGE 0: Lightweight static Audiobookshelf v2.39.0 Vue web UI (use Dockerfile.v3 for React UI) ###
 ARG WEBUI_IMAGE=ghcr.io/advplyr/audiobookshelf:2.39.0
 FROM ${WEBUI_IMAGE} AS upstream-webui
 
@@ -32,7 +34,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM alpine:3.22
 
 LABEL org.opencontainers.image.title="Monstrobook" \
-  org.opencontainers.image.description="Drop-in Go server for Audiobookshelf v2.39.0 web & mobile clients" \
+  org.opencontainers.image.description="Drop-in Go server (Audiobookshelf v3.0.0 API & DB compatible) with the lightweight v2.39.0 Vue web UI" \
   org.opencontainers.image.source="https://github.com/ppoloskov/monstrobook" \
   org.opencontainers.image.licenses="GPL-3.0"
 

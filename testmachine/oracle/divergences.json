@@ -16,11 +16,6 @@
       "client_impact": "Saving personal e-reader devices no longer deletes shared devices for everyone."
     },
     {
-      "id": "api-key-delete-root-owner",
-      "reason": "Upstream lets any admin delete an API key owned by root. Go applies the same only-root-touches-root rule as create and update; keys whose owner no longer exists stay deletable.",
-      "client_impact": "A non-root admin deleting a root-owned API key now gets 403."
-    },
-    {
       "id": "username-case-insensitive",
       "reason": "User.js checkUserExistsWithUsername is case-sensitive even though local login matches usernames case-insensitively. Go rejects case-only duplicate usernames on create and update.",
       "client_impact": "Creating or renaming a user to match an existing username in different case now returns 400."

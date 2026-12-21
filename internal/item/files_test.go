@@ -144,6 +144,23 @@ func TestCoverRawIsPublicAndCached(t *testing.T) {
 	}
 	testassert.RequireStatus(t, r.do(nil, "GET", "/api/items/"+i1+"/cover?format=gif", ""), 400, "unsupported format")
 	testassert.RequireStatus(t, r.do(nil, "GET", "/api/items/"+i2+"/cover?raw=1", ""), 404, "item without cover")
+	for _, ext := range []string{"png", "jpg", "jpeg", "webp", "JPG"} {
+		p := filepath.Join(dir, "cover."+ext)
+		mustWrite(t, p, "img-"+ext)
+		r.exec(`UPDATE books SET coverPath=? WHERE id='b1'`, p)
+		rec := r.do(nil, "GET", "/api/items/"+i1+"/cover?raw=1", "")
+		if rec.Code != 200 || rec.Body.String() != "img-"+ext {
+			t.Fatalf("raw cover .%s: status=%d body=%q", ext, rec.Code, rec.Body.String())
+		}
+	}
+	for _, name := range []string{"notes.txt", "page.html", "noext"} {
+		p := filepath.Join(dir, name)
+		mustWrite(t, p, "not-an-image")
+		r.exec(`UPDATE books SET coverPath=? WHERE id='b1'`, p)
+		testassert.RequireStatus(t, r.do(nil, "GET", "/api/items/"+i1+"/cover?raw=1", ""), 400, "non-image raw cover %s", name)
+	}
+	r.exec(`UPDATE books SET coverPath=? WHERE id='b1'`, filepath.Join(dir, "missing.txt"))
+	testassert.RequireStatus(t, r.do(nil, "GET", "/api/items/"+i1+"/cover?raw=1", ""), 404, "missing non-image raw cover")
 	r.exec(`UPDATE books SET coverPath='/etc/hosts' WHERE id='b1'`)
 	testassert.RequireStatus(t,
 		r.do(nil, "GET", "/api/items/"+i1+"/cover?raw=1", ""),

@@ -143,9 +143,18 @@ func TestOnlineUsersAndMe(t *testing.T) {
 func TestUserAdministration(t *testing.T) {
 	r := newRig(t)
 	code, doc := r.do("trial-root", "POST", "/api/users", `{"username":"pat","password":"secret1","isActive":true,"permissions":{"download":false,"update":true},"librariesAccessible":["l1"]}`)
-	perms, _ := doc["user"].(map[string]any)["permissions"].(map[string]any)
+	createdUser, _ := doc["user"].(map[string]any)
+	perms, _ := createdUser["permissions"].(map[string]any)
 	if code != 200 || perms["download"] != false || perms["update"] != true {
 		t.Fatalf("create: %d %v", code, doc)
+	}
+	if _, hasToken := createdUser["token"]; hasToken {
+		t.Fatalf("create response must omit token: %v", createdUser)
+	}
+	var tokenCount int
+	testassert.NoError(t, r.db.Get(context.Background(), &tokenCount, `SELECT COUNT(*) FROM users WHERE username = 'pat' AND token IS NULL`))
+	if tokenCount != 1 {
+		t.Fatalf("expected new user to have NULL token in DB")
 	}
 	if len(r.events) != 1 || r.events[0].audience != events.Admins || r.events[0].name != "user_added" {
 		t.Errorf("events = %v", r.events)
@@ -168,18 +177,25 @@ func TestUserAdministration(t *testing.T) {
 	if got := r.status("trial-root", "PATCH", "/api/users/"+id, `{"bookmarks":null}`); got != 400 {
 		t.Errorf("null read-only key: %d", got)
 	}
-	code, doc = r.do("trial-root", "PATCH", "/api/users/"+id, `{"email":null,"permissions":null,"isActive":false,"itemTagsSelected":["a"]}`)
+	code, doc = r.do("trial-root", "PATCH", "/api/users/"+id, `{"username":"pat2","email":null,"permissions":null,"isActive":false,"itemTagsSelected":["a"]}`)
 	user, _ := doc["user"].(map[string]any)
-	if code != 200 || user["isActive"] != false || user["email"] != nil || len(user["itemTagsSelected"].([]any)) != 1 || user["librariesAccessible"].([]any)[0] != "l1" {
+	if code != 200 || user["username"] != "pat2" || user["isActive"] != false || user["email"] != nil || len(user["itemTagsSelected"].([]any)) != 1 || user["librariesAccessible"].([]any)[0] != "l1" {
 		t.Errorf("update: %d %v", code, doc)
+	}
+	if _, hasToken := user["token"]; hasToken {
+		t.Errorf("update response must omit token: %v", user)
+	}
+	testassert.NoError(t, r.db.Get(context.Background(), &tokenCount, `SELECT COUNT(*) FROM users WHERE id = ? AND token IS NULL`, id))
+	if tokenCount != 1 {
+		t.Fatalf("expected renamed user %s to keep NULL token in DB", id)
 	}
 	if len(r.events) != 1 || r.events[0].audience != r.id("trial-root") || r.events[0].name != "user_updated" {
 		t.Errorf("update events = %v", r.events)
 	}
-	if got := r.status("trial-root", "PATCH", "/api/users/"+r.id("trial-root"), `{"username":"pat"}`); got != 400 {
+	if got := r.status("trial-root", "PATCH", "/api/users/"+r.id("trial-root"), `{"username":"pat2"}`); got != 400 {
 		t.Errorf("taken name: %d", got)
 	}
-	if got := r.status("trial-root", "PATCH", "/api/users/"+r.id("trial-root"), `{"username":"Pat"}`); got != 400 {
+	if got := r.status("trial-root", "PATCH", "/api/users/"+r.id("trial-root"), `{"username":"Pat2"}`); got != 400 {
 		t.Errorf("case-insensitive taken name on update: %d", got)
 	}
 	admin := r.id("trial-root")
@@ -452,27 +468,31 @@ func TestChangePasswordSetsRefreshCookieAndNullsGraceColumns(t *testing.T) {
 	}
 }
 
-func TestGetUserRedactsRootTokenForAdmin(t *testing.T) {
+func TestGetUserAndListUsersOmitToken(t *testing.T) {
 	r := newRig(t)
 	rootID := r.id("trial-root")
 	code, created := r.do("trial-root", "POST", "/api/users", `{"username":"subadmin","password":"secret1","type":"admin","isActive":true}`)
 	if code != 200 {
 		t.Fatalf("create admin: %d %v", code, created)
 	}
-	code, rootAsRoot := r.do("trial-root", "GET", "/api/users/"+rootID, "")
-	if code != 200 {
-		t.Fatalf("root getUser: %d %v", code, rootAsRoot)
-	}
-	rootToken, _ := rootAsRoot["token"].(string)
-	if rootToken == "" {
-		t.Fatalf("expected root to see its own non-empty token, got %v", rootAsRoot["token"])
-	}
-	code, rootAsAdmin := r.do("subadmin", "GET", "/api/users/"+rootID, "")
-	if code != 200 {
-		t.Fatalf("admin getUser: %d %v", code, rootAsAdmin)
-	}
-	if tok, ok := rootAsAdmin["token"].(string); !ok || tok != "" {
-		t.Fatalf("expected empty token for non-root admin, got %#v", rootAsAdmin["token"])
+	for _, as := range []string{"trial-root", "subadmin"} {
+		code, gotUser := r.do(as, "GET", "/api/users/"+rootID, "")
+		if code != 200 {
+			t.Fatalf("%s getUser: %d %v", as, code, gotUser)
+		}
+		if _, hasToken := gotUser["token"]; hasToken {
+			t.Fatalf("%s getUser must omit token, got %#v", as, gotUser["token"])
+		}
+		code, listDoc := r.do(as, "GET", "/api/users", "")
+		if code != 200 {
+			t.Fatalf("%s listUsers: %d %v", as, code, listDoc)
+		}
+		for _, item := range listDoc["users"].([]any) {
+			u := item.(map[string]any)
+			if _, hasToken := u["token"]; hasToken {
+				t.Fatalf("%s listUsers must omit token on user %v", as, u["username"])
+			}
+		}
 	}
 }
 

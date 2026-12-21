@@ -83,7 +83,8 @@ func (h *Handler) itemSource(ctx context.Context, id string) (*source, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load feed item: %w", err)
 	}
-	src := &source{libraryID: db.Val(it.LibraryID), siteURL: "/item/" + id, updatedAt: it.UpdatedAt}
+	libID := db.Val(it.LibraryID)
+	src := &source{libraryID: libID, siteURL: "/library/" + libID + "/item/" + id, updatedAt: it.UpdatedAt}
 	if p := it.Podcast; p != nil {
 		podcastSource(p, src)
 		return src, nil
@@ -253,7 +254,7 @@ func (h *Handler) aggregateSource(ctx context.Context, kind entityKind, id strin
 		}
 		src.libraryID = db.Val(withAudio[0].LibraryID)
 	}
-	src.siteURL = "/collection/" + id
+	src.siteURL = "/library/" + src.libraryID + "/collection/" + id
 	if kind == seriesFeed {
 		src.siteURL = "/library/" + src.libraryID + "/series/" + id
 	}

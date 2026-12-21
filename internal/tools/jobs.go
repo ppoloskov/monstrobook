@@ -53,7 +53,7 @@ func (h *Handler) newJob(action, userID string, b book, title, key, description,
 		cache: cacheDir,
 		temp:  filepath.Join(cacheDir, ".tmp-"+taskID),
 	}
-	j.Task = events.NewTask(taskID, action, nil).Titled(title, key, []string{}).Described(description, descriptionKey, db.Val(b.media.Title))
+	j.Task = events.NewTask(taskID, action, nil).Titled(title, key, []string{}).Described(description, descriptionKey, db.Val(b.media.Title)).ForAdmin()
 	j.Data = j.data
 	return j
 }

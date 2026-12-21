@@ -23,16 +23,12 @@ type NewUser struct {
 	OIDCSub      string          // linked OpenID subject, or ""
 }
 
-// CreateUser inserts a user and returns its row. Its permanent token
-// (users.token) is signed here.
+// CreateUser inserts a user and returns its row. Legacy users.token is left
+// NULL.
 func (s *Service) CreateUser(ctx context.Context, in NewUser) (db.User, error) {
 	id, err := ids.New()
 	if err != nil {
 		return db.User{}, fmt.Errorf("user id: %w", err)
-	}
-	token, err := s.legacyToken(id, in.Username)
-	if err != nil {
-		return db.User{}, fmt.Errorf("user token: %w", err)
 	}
 	permissions := DefaultPermissions(in.Type)
 	if in.Permissions != nil {
@@ -44,7 +40,7 @@ func (s *Service) CreateUser(ctx context.Context, in NewUser) (db.User, error) {
 	}
 	now := db.Now()
 	user := db.User{
-		ID: id, Username: &in.Username, Email: in.Email, Pash: in.PasswordHash, Type: &in.Type, Token: &token,
+		ID: id, Username: &in.Username, Email: in.Email, Pash: in.PasswordHash, Type: &in.Type,
 		IsActive: db.Bool(in.Active), Permissions: db.JSON[db.Permissions]{V: permissions},
 		Bookmarks: db.JSON[[]db.Bookmark]{V: []db.Bookmark{}}, ExtraData: db.JSON[*db.UserExtra]{V: &extra},
 		CreatedAt: now, UpdatedAt: now,

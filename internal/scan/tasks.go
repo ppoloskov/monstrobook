@@ -42,7 +42,8 @@ func (s *Scanner) startScanTask(ctx context.Context, libraryID string) events.Ta
 		}
 	}
 	task := events.NewTask(ids.Must(), "library-scan", data).
-		Titled(fmt.Sprintf("Scanning %q library", data.LibraryName), "MessageTaskScanningLibrary", []string{data.LibraryName})
+		Titled(fmt.Sprintf("Scanning %q library", data.LibraryName), "MessageTaskScanningLibrary", []string{data.LibraryName}).
+		ForLibrary(libraryID)
 	task.ShowSuccess = true
 	s.emit.TaskStarted(task)
 	return task

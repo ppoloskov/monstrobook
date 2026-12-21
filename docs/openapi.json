@@ -2,8 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Monstrobook / Audiobookshelf API",
-    "version": "2.37.2",
-    "description": "Auto-generated OpenAPI 3.0.3 specification from pinned upstream Audiobookshelf v2.37.2 via the Twin-Server Differential Oracle."
+    "version": "3.0.0",
+    "description": "Auto-generated OpenAPI 3.0.3 specification from pinned upstream Audiobookshelf v3.0.0 via the Twin-Server Differential Oracle."
   },
   "servers": [
     {
@@ -1133,9 +1133,6 @@
                         "seriesHideFromContinueListening": {
                           "type": "array",
                           "items": {}
-                        },
-                        "token": {
-                          "type": "string"
                         },
                         "type": {
                           "type": "string"
@@ -18688,9 +18685,6 @@
                       "type": "array",
                       "items": {}
                     },
-                    "token": {
-                      "type": "string"
-                    },
                     "type": {
                       "type": "string"
                     },
@@ -18927,6 +18921,16 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }
@@ -20984,9 +20988,6 @@
                       "type": "array",
                       "items": {}
                     },
-                    "token": {
-                      "type": "string"
-                    },
                     "type": {
                       "type": "string"
                     },
@@ -21382,9 +21383,6 @@
                       "type": "array",
                       "items": {}
                     },
-                    "token": {
-                      "type": "string"
-                    },
                     "type": {
                       "type": "string"
                     },
@@ -21586,9 +21584,6 @@
                       "items": {
                         "type": "string"
                       }
-                    },
-                    "token": {
-                      "type": "string"
                     },
                     "type": {
                       "type": "string"
@@ -25410,6 +25405,633 @@
             "description": "Forbidden",
             "content": {
               "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/podcasts/episodes/batch/delete": {
+      "post": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "POST /api/podcasts/episodes/batch/delete",
+        "description": "Requires user authentication.",
+        "operationId": "postApiPodcastsEpisodesBatchDelete",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "episodes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "episodeId": {
+                          "type": "string"
+                        },
+                        "libraryItemId": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "removed": {
+                      "type": "integer"
+                    },
+                    "success": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/podcasts/episodes/batch/download": {
+      "post": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "POST /api/podcasts/episodes/batch/download",
+        "description": "Requires user authentication.",
+        "operationId": "postApiPodcastsEpisodesBatchDownload",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "episodes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "episodeId": {
+                          "type": "string"
+                        },
+                        "libraryItemId": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/podcasts/episodes/batch/get": {
+      "post": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "POST /api/podcasts/episodes/batch/get",
+        "description": "Requires user authentication.",
+        "operationId": "postApiPodcastsEpisodesBatchGet",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "episodes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "episodeId": {
+                          "type": "string"
+                        },
+                        "libraryItemId": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "episodes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "addedAt": {
+                            "type": "integer"
+                          },
+                          "audioFile": {
+                            "type": "object",
+                            "properties": {
+                              "addedAt": {
+                                "type": "integer"
+                              },
+                              "bitRate": {
+                                "type": "integer"
+                              },
+                              "channelLayout": {
+                                "type": "string"
+                              },
+                              "channels": {
+                                "type": "integer"
+                              },
+                              "chapters": {
+                                "type": "array",
+                                "items": {}
+                              },
+                              "codec": {
+                                "type": "string"
+                              },
+                              "discNumFromFilename": {},
+                              "discNumFromMeta": {
+                                "type": "integer"
+                              },
+                              "duration": {
+                                "type": "number"
+                              },
+                              "embeddedCoverArt": {},
+                              "error": {},
+                              "exclude": {
+                                "type": "boolean"
+                              },
+                              "format": {
+                                "type": "string"
+                              },
+                              "index": {
+                                "type": "integer"
+                              },
+                              "ino": {
+                                "type": "string"
+                              },
+                              "language": {},
+                              "manuallyVerified": {
+                                "type": "boolean"
+                              },
+                              "metaTags": {
+                                "type": "object",
+                                "properties": {
+                                  "tagAlbum": {
+                                    "type": "string"
+                                  },
+                                  "tagArtist": {
+                                    "type": "string"
+                                  },
+                                  "tagComment": {
+                                    "type": "string"
+                                  },
+                                  "tagDate": {
+                                    "type": "string"
+                                  },
+                                  "tagDisc": {
+                                    "type": "string"
+                                  },
+                                  "tagEncoder": {
+                                    "type": "string"
+                                  },
+                                  "tagGenre": {
+                                    "type": "string"
+                                  },
+                                  "tagTitle": {
+                                    "type": "string"
+                                  },
+                                  "tagTrack": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              "metadata": {
+                                "type": "object",
+                                "properties": {
+                                  "birthtimeMs": {
+                                    "type": "integer"
+                                  },
+                                  "ctimeMs": {
+                                    "type": "integer"
+                                  },
+                                  "ext": {
+                                    "type": "string"
+                                  },
+                                  "filename": {
+                                    "type": "string"
+                                  },
+                                  "mtimeMs": {
+                                    "type": "integer"
+                                  },
+                                  "path": {
+                                    "type": "string"
+                                  },
+                                  "relPath": {
+                                    "type": "string"
+                                  },
+                                  "size": {
+                                    "type": "integer"
+                                  }
+                                }
+                              },
+                              "mimeType": {
+                                "type": "string"
+                              },
+                              "timeBase": {
+                                "type": "string"
+                              },
+                              "trackNumFromFilename": {},
+                              "trackNumFromMeta": {
+                                "type": "integer"
+                              },
+                              "updatedAt": {
+                                "type": "integer"
+                              }
+                            }
+                          },
+                          "audioTrack": {
+                            "type": "object",
+                            "properties": {
+                              "addedAt": {
+                                "type": "integer"
+                              },
+                              "bitRate": {
+                                "type": "integer"
+                              },
+                              "channelLayout": {
+                                "type": "string"
+                              },
+                              "channels": {
+                                "type": "integer"
+                              },
+                              "chapters": {
+                                "type": "array",
+                                "items": {}
+                              },
+                              "codec": {
+                                "type": "string"
+                              },
+                              "contentUrl": {
+                                "type": "string"
+                              },
+                              "discNumFromFilename": {},
+                              "discNumFromMeta": {
+                                "type": "integer"
+                              },
+                              "duration": {
+                                "type": "number"
+                              },
+                              "embeddedCoverArt": {},
+                              "error": {},
+                              "exclude": {
+                                "type": "boolean"
+                              },
+                              "format": {
+                                "type": "string"
+                              },
+                              "index": {
+                                "type": "integer"
+                              },
+                              "ino": {
+                                "type": "string"
+                              },
+                              "language": {},
+                              "manuallyVerified": {
+                                "type": "boolean"
+                              },
+                              "metaTags": {
+                                "type": "object",
+                                "properties": {
+                                  "tagAlbum": {
+                                    "type": "string"
+                                  },
+                                  "tagArtist": {
+                                    "type": "string"
+                                  },
+                                  "tagComment": {
+                                    "type": "string"
+                                  },
+                                  "tagDate": {
+                                    "type": "string"
+                                  },
+                                  "tagDisc": {
+                                    "type": "string"
+                                  },
+                                  "tagEncoder": {
+                                    "type": "string"
+                                  },
+                                  "tagGenre": {
+                                    "type": "string"
+                                  },
+                                  "tagTitle": {
+                                    "type": "string"
+                                  },
+                                  "tagTrack": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              "metadata": {
+                                "type": "object",
+                                "properties": {
+                                  "birthtimeMs": {
+                                    "type": "integer"
+                                  },
+                                  "ctimeMs": {
+                                    "type": "integer"
+                                  },
+                                  "ext": {
+                                    "type": "string"
+                                  },
+                                  "filename": {
+                                    "type": "string"
+                                  },
+                                  "mtimeMs": {
+                                    "type": "integer"
+                                  },
+                                  "path": {
+                                    "type": "string"
+                                  },
+                                  "relPath": {
+                                    "type": "string"
+                                  },
+                                  "size": {
+                                    "type": "integer"
+                                  }
+                                }
+                              },
+                              "mimeType": {
+                                "type": "string"
+                              },
+                              "startOffset": {
+                                "type": "integer"
+                              },
+                              "timeBase": {
+                                "type": "string"
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "trackNumFromFilename": {},
+                              "trackNumFromMeta": {
+                                "type": "integer"
+                              },
+                              "updatedAt": {
+                                "type": "integer"
+                              }
+                            }
+                          },
+                          "chapters": {
+                            "type": "array",
+                            "items": {}
+                          },
+                          "description": {
+                            "type": "string"
+                          },
+                          "duration": {
+                            "type": "number"
+                          },
+                          "enclosure": {},
+                          "episode": {
+                            "type": "string"
+                          },
+                          "episodeType": {},
+                          "guid": {},
+                          "id": {
+                            "type": "string"
+                          },
+                          "index": {},
+                          "libraryItemId": {
+                            "type": "string"
+                          },
+                          "oldEpisodeId": {},
+                          "podcastId": {
+                            "type": "string"
+                          },
+                          "pubDate": {
+                            "type": "string"
+                          },
+                          "publishedAt": {
+                            "type": "integer"
+                          },
+                          "season": {
+                            "type": "string"
+                          },
+                          "size": {
+                            "type": "integer"
+                          },
+                          "subtitle": {
+                            "type": "string",
+                            "nullable": true
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "updatedAt": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/podcasts/episodes/batch/update": {
+      "post": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "POST /api/podcasts/episodes/batch/update",
+        "description": "Requires user authentication.",
+        "operationId": "postApiPodcastsEpisodesBatchUpdate",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "episodeId": {
+                      "type": "string"
+                    },
+                    "libraryItemId": {
+                      "type": "string"
+                    },
+                    "payload": {
+                      "type": "object",
+                      "properties": {
+                        "chapters": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "end": {
+                                "type": "integer"
+                              },
+                              "id": {
+                                "type": "integer"
+                              },
+                              "start": {
+                                "type": "integer"
+                              },
+                              "title": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "title": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "updates": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "text/html": {
                 "schema": {
                   "type": "string"
                 }
@@ -31302,9 +31924,6 @@
                             "type": "array",
                             "items": {}
                           },
-                          "token": {
-                            "type": "string"
-                          },
                           "type": {
                             "type": "string"
                           },
@@ -31474,9 +32093,6 @@
                         "seriesHideFromContinueListening": {
                           "type": "array",
                           "items": {}
-                        },
-                        "token": {
-                          "type": "string"
                         },
                         "type": {
                           "type": "string"
@@ -31839,9 +32455,6 @@
                       "type": "array",
                       "items": {}
                     },
-                    "token": {
-                      "type": "string"
-                    },
                     "type": {
                       "type": "string"
                     },
@@ -31996,9 +32609,6 @@
                         "seriesHideFromContinueListening": {
                           "type": "array",
                           "items": {}
-                        },
-                        "token": {
-                          "type": "string"
                         },
                         "type": {
                           "type": "string"
@@ -33548,9 +34158,6 @@
                           "type": "array",
                           "items": {}
                         },
-                        "token": {
-                          "type": "string"
-                        },
                         "type": {
                           "type": "string"
                         },
@@ -34193,9 +34800,6 @@
                         "seriesHideFromContinueListening": {
                           "type": "array",
                           "items": {}
-                        },
-                        "token": {
-                          "type": "string"
                         },
                         "type": {
                           "type": "string"

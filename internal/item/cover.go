@@ -71,6 +71,13 @@ func (h *Handler) cover(w http.ResponseWriter, r *http.Request) error {
 		return httpx.NotFound()
 	}
 	if r.URL.Query().Get("raw") != "" {
+		if info, err := os.Stat(path); err != nil || info.IsDir() {
+			return httpx.NotFound()
+		}
+		if ext := coverExt(path); !isSupportedCoverExt(ext) {
+			slog.Warn("raw cover has unsupported extension", "item", ref.ID, "ext", ext)
+			return httpx.BadRequest("")
+		}
 		if w.Header().Get("Cache-Control") == "" {
 			w.Header().Set("Cache-Control", "public, max-age=0")
 		}
@@ -236,11 +243,23 @@ func (h *Handler) uploadCover(w http.ResponseWriter, r *http.Request, user *auth
 	return httpx.JSON(w, r, coverResult{true, cover})
 }
 
+func coverExt(path string) string {
+	return strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
+}
+
+func isSupportedCoverExt(ext string) bool {
+	switch ext {
+	case "png", "jpg", "jpeg", "webp":
+		return true
+	}
+	return false
+}
+
 // saveCoverUpload stores an uploaded image as <dir>/cover.<ext>. The error text
 // is sent to the client.
 func (h *Handler) saveCoverUpload(dir string, header *multipart.FileHeader) (string, error) {
-	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(header.Filename)), ".")
-	if !strings.Contains(","+supportedCovers+",", ","+ext+",") || ext == "" {
+	ext := coverExt(header.Filename)
+	if !isSupportedCoverExt(ext) {
 		return "", fmt.Errorf("Invalid image type %s (Supported: %s)", filepath.Ext(strings.ToLower(header.Filename)), supportedCovers)
 	}
 	failed := errors.New("Failed to move cover into destination")

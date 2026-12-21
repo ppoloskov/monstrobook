@@ -13,15 +13,15 @@ import (
 
 // Authenticate resolves the credential of r to its active user. The
 // credential is a bearer token or the ?token= query parameter: an access
-// token, a legacy user token or an API key. Refresh tokens are not accepted. A
-// failure is ErrExpired for an expired token; every other message is for logs
-// and socket auth only.
+// token (type "access" with non-zero exp) or an API key. Refresh and legacy
+// typeless/non-expiring tokens are not accepted. A failure is ErrExpired for an
+// expired token; every other message is for logs and socket auth only.
 func (s *Service) Authenticate(r *http.Request) (*Principal, error) {
 	claims, err := parse(s.secret, requestToken(r), time.Now())
 	if err != nil {
 		return nil, err
 	}
-	if claims.Type == typeRefresh {
+	if !claims.isAPIKey() && !claims.isBearerAccess() {
 		return nil, errInvalidToken
 	}
 	var user db.User

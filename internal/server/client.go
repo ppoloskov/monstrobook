@@ -50,7 +50,7 @@ func clientProxyHandler(targetURL, basePath string) http.Handler {
 // own 404 page, so any GET that is not a file and does not look like an asset
 // (no extension) gets index.html. A missing asset is a plain 404. Directories
 // are never listed.
-func clientHandler(root string) http.Handler {
+func clientHandler(root, routerBase string) http.Handler {
 	var files fs.FS
 	if root != "" {
 		if info, err := os.Stat(root); err == nil && info.IsDir() {
@@ -60,19 +60,31 @@ func clientHandler(root string) http.Handler {
 	if files == nil {
 		files = webui.FS
 	}
-	return clientHandlerFS(files)
+	return clientHandlerFS(files, routerBase)
 }
 
-func clientHandlerFS(files fs.FS) http.Handler {
+func clientHandlerFS(files fs.FS, routerBase string) http.Handler {
 	if files == nil {
 		return http.NotFoundHandler()
 	}
+	base := strings.TrimRight(routerBase, "/")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.NotFound(w, r)
 			return
 		}
 		name := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if target, ok := legacyVueFeedTarget(name); ok {
+			location := target
+			if base != "" && strings.HasPrefix(r.RequestURI, base+"/") {
+				location = base + target
+			}
+			if r.URL.RawQuery != "" {
+				location += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, location, http.StatusFound)
+			return
+		}
 		if name == "" {
 			name = "index.html"
 		}
@@ -86,6 +98,16 @@ func clientHandlerFS(files fs.FS) http.Handler {
 			http.NotFound(w, r)
 		}
 	})
+}
+
+// legacyVueFeedTarget maps v3 RSS siteURL paths (/library/<lib>/item/<id> and
+// /library/<lib>/collection/<id>) to the routes the v2.39.0 Vue client handles.
+func legacyVueFeedTarget(cleaned string) (string, bool) {
+	parts := strings.Split(cleaned, "/")
+	if len(parts) == 4 && parts[0] == "library" && parts[1] != "" && (parts[2] == "item" || parts[2] == "collection") && parts[3] != "" {
+		return "/" + parts[2] + "/" + parts[3], true
+	}
+	return "", false
 }
 
 // serveFile serves name when it is a regular file and reports whether it did.

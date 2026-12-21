@@ -261,7 +261,8 @@ func (w *watcher) addUpdate(libraryID, path string) bool {
 
 func newWatcherTask(libraryID, name string) events.Task {
 	t := events.NewTask(ids.Must(), "watcher-scan", scanTaskData{LibraryID: libraryID, LibraryName: name}).
-		Titled(fmt.Sprintf("Scanning file changes in %q", name), "MessageTaskScanningFileChanges", []string{name})
+		Titled(fmt.Sprintf("Scanning file changes in %q", name), "MessageTaskScanningFileChanges", []string{name}).
+		ForLibrary(libraryID)
 	t.ShowSuccess = true
 	return t
 }

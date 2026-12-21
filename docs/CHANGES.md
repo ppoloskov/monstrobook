@@ -216,6 +216,30 @@ Upstream v2.39.0 behaviour that Go now follows (client-visible):
 Databases stamped v2.37.2, v2.38.0 or v2.39.0 all open (same schema); this is
 the rollback contract, not a protocol difference.
 
+## Audiobookshelf v3.0.0
+
+Upstream v3.0.0 behaviour that Go now follows (client-visible):
+
+- Legacy user API tokens (`users.token`) are removed; authentication uses JWTs
+  and API keys (`apiKeys`).
+- `GET /api/items/:id/cover?raw=1` enforces supported image file extensions.
+- `GET /api/tasks` filters returned tasks by user access and restricts
+  `queuedTaskData` to admins.
+- Socket.IO events are scoped to authorized users.
+- `POST /api/session/local` and `POST /api/session/local-all` return 403
+  (`statusCode`) on library access denial.
+- RSS feed `siteURL` links use `/library/:libraryId/item/:id` and
+  `/library/:libraryId/collection/:id`.
+- `DELETE /api/api-keys/:id` root ownership check now matches upstream.
+
+The default Docker image and `-tags embedui` release binaries retain the
+lightweight static v2.39.0 Vue web client (with automatic redirects from v3 RSS
+`/library/:lib/item/:id` and `/library/:lib/collection/:id` paths to Vue
+routes), while `Dockerfile.v3` pairs with the v3.0.0 Next.js React UI.
+
+Databases stamped `2.37.2`, `2.38.0`, `2.39.0`, or `3.0.0` all open unchanged
+with no schema migration.
+
 ## Removed emulation
 
 - No fake session cookie and no other Express behaviour emulation in the auth

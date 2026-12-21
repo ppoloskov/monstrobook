@@ -92,9 +92,6 @@ func (h *Handler) listUsers(w http.ResponseWriter, r *http.Request, me *auth.Pri
 	users := make([]listedUser, len(rows))
 	for i, row := range rows {
 		users[i].UserView = auth.ViewOf(row)
-		if db.Val(row.Type) == "root" && !me.IsRoot() {
-			users[i].Token = db.Ptr("")
-		}
 	}
 	return httpx.JSON(w, r, wrap("users", users))
 }
@@ -264,9 +261,6 @@ func (h *Handler) getUser(w http.ResponseWriter, r *http.Request, me *auth.Princ
 		return err
 	}
 	view := auth.ViewOf(target)
-	if db.Val(target.Type) == "root" && !me.IsRoot() {
-		view.Token = db.Ptr("")
-	}
 	return httpx.JSON(w, r, userDetail{view, decorated})
 }
 
@@ -349,7 +343,7 @@ func (h *Handler) updateUser(w http.ResponseWriter, r *http.Request, me *auth.Pr
 			}
 			credentialsChanged, err = h.apply(ctx, u, raw, passwordHash, hashErr)
 			return err
-		}, "username", "email", "pash", "token", "type", "isActive", "permissions")
+		}, "username", "email", "pash", "type", "isActive", "permissions")
 		if err != nil || !saved {
 			return err
 		}
@@ -383,11 +377,7 @@ func (h *Handler) apply(ctx context.Context, u *db.User, raw json.RawMessage, pa
 		if err := h.checkUsername(ctx, name, u.ID); err != nil {
 			return false, err
 		}
-		token, err := h.auth.LegacyToken(u.ID, name)
-		if err != nil {
-			return false, err
-		}
-		u.Username, u.Token, credentialsChanged = &name, &token, true
+		u.Username, credentialsChanged = &name, true
 	}
 	if db.Val(req.Password) != "" {
 		if hashErr != nil {

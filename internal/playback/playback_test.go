@@ -513,7 +513,7 @@ func TestDeviceRowIsWrittenFromClientDeviceInfo(t *testing.T) {
 	}
 	play(`{"deviceId":"dev-2","clientName":"Abs iOS","model":"iPhone"}`)
 	d = read("dev-2")
-	if d.ClientVersion != "2.39.0" || db.Val(d.DeviceName) != "Unknown iPhone" || d.DeviceVersion != nil {
+	if d.ClientVersion != "3.0.0" || db.Val(d.DeviceName) != "Unknown iPhone" || d.DeviceVersion != nil {
 		t.Errorf("ios device = %+v", d)
 	}
 	play(`{"deviceId":"dev-3"}`)
@@ -830,7 +830,9 @@ func TestLocalSyncCrossUserIDORAndAccess(t *testing.T) {
 
 	// Another user cannot overwrite listenerID's session via /api/session/local or /api/session/local-all.
 	hijack := fmt.Sprintf(`{"id":%q,"libraryItemId":%q,"currentTime":99,"timeListening":99,"startedAt":%d,"updatedAt":%d}`, sharedUUID, novelItem, now-1000, now+5000)
-	e.expect(t, 403, finisherID, "POST", "/api/session/local", hijack)
+	if w := e.expect(t, 403, finisherID, "POST", "/api/session/local", hijack); w.Body.String() != "Unauthorized" {
+		t.Fatalf("local cross-user hijack body = %q, want %q", w.Body.String(), "Unauthorized")
+	}
 	var owner string
 	var cur float64
 	e.row(t, &owner, `SELECT userId FROM playbackSessions WHERE id = ?`, sharedUUID)
@@ -844,8 +846,8 @@ func TestLocalSyncCrossUserIDORAndAccess(t *testing.T) {
 		Results []localResult `json:"results"`
 	}
 	testassert.NoError(t, json.Unmarshal(e.expect(t, 200, finisherID, "POST", "/api/session/local-all", batch).Body.Bytes(), &res))
-	if len(res.Results) != 1 || res.Results[0].Success || res.Results[0].Error == "" {
-		t.Fatalf("local-all cross-user hijack result = %+v, want failure", res.Results)
+	if len(res.Results) != 1 || res.Results[0].Success || res.Results[0].StatusCode != 403 || res.Results[0].Error != "Unauthorized" {
+		t.Fatalf("local-all cross-user hijack result = %+v, want statusCode 403 Unauthorized", res.Results)
 	}
 
 	// An admin may sync another user's session (PlaybackSessionManager.js:207):
@@ -874,7 +876,17 @@ func TestLocalSyncCrossUserIDORAndAccess(t *testing.T) {
 	if _, err := e.d.Exec(context.Background(), `UPDATE users SET permissions = json_set(permissions, '$.accessAllLibraries', json('false')) WHERE id = ?`, finisherID); err != nil {
 		t.Fatal(err)
 	}
-	e.expect(t, 403, finisherID, "POST", "/api/session/local", fmt.Sprintf(`{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","libraryItemId":%q,"currentTime":5,"timeListening":1,"updatedAt":%d}`, novelItem, now))
+	deniedBody := fmt.Sprintf(`{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","libraryItemId":%q,"currentTime":5,"timeListening":1,"updatedAt":%d}`, novelItem, now)
+	if w := e.expect(t, 403, finisherID, "POST", "/api/session/local", deniedBody); w.Body.String() != "User does not have access to this library item" {
+		t.Fatalf("unauthorized local sync body = %q, want %q", w.Body.String(), "User does not have access to this library item")
+	}
+	var deniedBatchRes struct {
+		Results []localResult `json:"results"`
+	}
+	testassert.NoError(t, json.Unmarshal(e.expect(t, 200, finisherID, "POST", "/api/session/local-all", fmt.Sprintf(`{"sessions":[%s]}`, deniedBody)).Body.Bytes(), &deniedBatchRes))
+	if len(deniedBatchRes.Results) != 1 || deniedBatchRes.Results[0].Success || deniedBatchRes.Results[0].StatusCode != 403 || deniedBatchRes.Results[0].Error != "User does not have access to this library item" {
+		t.Fatalf("local-all unauthorized result = %+v, want statusCode 403 access error", deniedBatchRes.Results)
+	}
 	if n := e.count(t, `SELECT COUNT(*) FROM playbackSessions WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'`); n != 0 {
 		t.Fatalf("unauthorized local sync created session row")
 	}

@@ -187,50 +187,68 @@ function main() {
   const { jsonOut } = parseArgs(process.argv.slice(2))
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'routes.json'), 'utf8'))
   const serverRoutes = manifest.routes || []
-  const web = extractWebClient()
+  const hasWebClientSource = fs.existsSync(path.join(upstreamDir, 'client', 'pages'))
   const corpus = loadOracleCorpus()
-
-  const webHttp = [...web.httpMap.keys()].sort()
-  const matrixMatched = [], matrixSkipped = [], matrixUnmatched = [], flowMatched = []
-  for (const key of webHttp) {
-    const [method, p] = key.split(' ')
-    const hits = serverRoutes.filter((r) => matchSegments(method, p, r))
-    if (hits.some((r) => !r.skip)) matrixMatched.push(key)
-    else if (hits.length > 0) matrixSkipped.push(key)
-    else matrixUnmatched.push(key)
-    if (corpus.flowSpecs.some((f) => matchSegments(method, p, f))) flowMatched.push(key)
-  }
-
-  const appListeners = [...web.listeners.keys()].filter((e) => !SOCKET_BUILTINS.has(e)).sort()
-  const allListeners = [...web.listeners.keys()].sort()
-  const allEmitters = [...web.emitters.keys()].sort()
-  const listenersObserved = appListeners.filter((e) => corpus.socketObserved.has(e))
-  const emittersExercised = allEmitters.filter((e) => corpus.socketEmitted.has(e))
   const mobile = summarizeMobileClients(serverRoutes, corpus.flowSpecs)
 
-  const report = {
-    routesManifest: { total: serverRoutes.length, probed: serverRoutes.filter((r) => !r.skip).length },
-    webClient: {
-      uniqueHttpRoutes: webHttp.length,
-      matchedMatrixProbed: matrixMatched.length,
-      matchedMatrixSkipped: matrixSkipped.length,
-      unmatchedMatrix: matrixUnmatched,
-      exercisedByFlows: flowMatched.length,
-      notInFlows: webHttp.filter((k) => !flowMatched.includes(k)),
-      socketListenersTotal: allListeners.length,
-      socketAppListeners: appListeners.length,
-      socketListenersNamedInOracle: listenersObserved,
-      socketEmittersTotal: allEmitters.length,
-      socketEmittersExercised: emittersExercised,
-      flowCheckSocketSteps: corpus.checkSocketSteps,
-    },
-    mobileClients: mobile,
+  let report
+  if (!hasWebClientSource) {
+    report = {
+      routesManifest: { total: serverRoutes.length, probed: serverRoutes.filter((r) => !r.skip).length },
+      webClient: {
+        available: false,
+        note: 'upstream v3.0.0 removed client/ (moved to audiobookshelf-client-react)',
+      },
+      mobileClients: mobile,
+    }
+    console.log('=== Real Client Compatibility Audit (Mobile Clients; Web Nuxt client/ removed in upstream v3.0.0) ===')
+    console.log('Note: upstream v3.0.0 removed client/ (moved to audiobookshelf-client-react); skipping static Nuxt $axios/Socket.IO scan.')
+    console.log(`Oracle routes.json: ${report.routesManifest.probed} probed / ${report.routesManifest.total} total`)
+  } else {
+    const web = extractWebClient()
+    const webHttp = [...web.httpMap.keys()].sort()
+    const matrixMatched = [], matrixSkipped = [], matrixUnmatched = [], flowMatched = []
+    for (const key of webHttp) {
+      const [method, p] = key.split(' ')
+      const hits = serverRoutes.filter((r) => matchSegments(method, p, r))
+      if (hits.some((r) => !r.skip)) matrixMatched.push(key)
+      else if (hits.length > 0) matrixSkipped.push(key)
+      else matrixUnmatched.push(key)
+      if (corpus.flowSpecs.some((f) => matchSegments(method, p, f))) flowMatched.push(key)
+    }
+
+    const appListeners = [...web.listeners.keys()].filter((e) => !SOCKET_BUILTINS.has(e)).sort()
+    const allListeners = [...web.listeners.keys()].sort()
+    const allEmitters = [...web.emitters.keys()].sort()
+    const listenersObserved = appListeners.filter((e) => corpus.socketObserved.has(e))
+    const emittersExercised = allEmitters.filter((e) => corpus.socketEmitted.has(e))
+
+    report = {
+      routesManifest: { total: serverRoutes.length, probed: serverRoutes.filter((r) => !r.skip).length },
+      webClient: {
+        available: true,
+        uniqueHttpRoutes: webHttp.length,
+        matchedMatrixProbed: matrixMatched.length,
+        matchedMatrixSkipped: matrixSkipped.length,
+        unmatchedMatrix: matrixUnmatched,
+        exercisedByFlows: flowMatched.length,
+        notInFlows: webHttp.filter((k) => !flowMatched.includes(k)),
+        socketListenersTotal: allListeners.length,
+        socketAppListeners: appListeners.length,
+        socketListenersNamedInOracle: listenersObserved,
+        socketEmittersTotal: allEmitters.length,
+        socketEmittersExercised: emittersExercised,
+        flowCheckSocketSteps: corpus.checkSocketSteps,
+      },
+      mobileClients: mobile,
+    }
+
+    console.log('=== Real Client Compatibility Audit (Web Nuxt SPA + 6 Mobile Clients) ===')
+    console.log(`Oracle routes.json: ${report.routesManifest.probed} probed / ${report.routesManifest.total} total`)
+    console.log(`Web HTTP routes   : ${webHttp.length} unique | ${matrixMatched.length} matched probed matrix (${matrixSkipped.length} skipped-only, ${matrixUnmatched.length} unmatched) | ${flowMatched.length} exercised by flows/complex*.go`)
+    console.log(`Web Socket.IO     : ${allListeners.length} listeners (${appListeners.length} app + ${allListeners.length - appListeners.length} built-ins), ${listenersObserved.length} explicitly asserted in oracle (${corpus.checkSocketSteps} flow check_sockets steps capture broadcasts); ${emittersExercised.length}/${allEmitters.length} emitters exercised`)
   }
 
-  console.log('=== Real Client Compatibility Audit (Web Nuxt SPA + 6 Mobile Clients) ===')
-  console.log(`Oracle routes.json: ${report.routesManifest.probed} probed / ${report.routesManifest.total} total`)
-  console.log(`Web HTTP routes   : ${webHttp.length} unique | ${matrixMatched.length} matched probed matrix (${matrixSkipped.length} skipped-only, ${matrixUnmatched.length} unmatched) | ${flowMatched.length} exercised by flows/complex*.go`)
-  console.log(`Web Socket.IO     : ${allListeners.length} listeners (${appListeners.length} app + ${allListeners.length - appListeners.length} built-ins), ${listenersObserved.length} explicitly asserted in oracle (${corpus.checkSocketSteps} flow check_sockets steps capture broadcasts); ${emittersExercised.length}/${allEmitters.length} emitters exercised`)
   if (mobile.length > 0) {
     console.log('\nMobile Client      | Raw Ops | Unique | Matrix | Flows')
     console.log('-------------------+---------+--------+--------+------')

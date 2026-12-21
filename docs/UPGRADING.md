@@ -50,7 +50,10 @@ grep '"version"' .oracle-upstream/package.json
 ```
 
 `fetch-upstream.mjs` keys its cache on the commit, so a stale
-`.oracle-upstream` is refetched automatically.
+`.oracle-upstream` is refetched automatically. For v3.0.0+, upstream TypeScript
+also requires `REACT_CLIENT_PATH` (`client-react`) to boot; `fetch-upstream.mjs`
+runs `npm run fetch-client` automatically when `scripts/fetch-client-react-runtime.js`
+is present, and `testmachine/oracle/runtime.go` sets `REACT_CLIENT_PATH`.
 
 ## 3. Bump the version stamps
 
@@ -72,8 +75,12 @@ a row is missing, so a user can still go back to TypeScript.
 The official web client is copied from the upstream image. It is not built
 from source.
 
-- [Dockerfile](../Dockerfile): `ARG WEBUI_IMAGE=ghcr.io/advplyr/audiobookshelf:NEW`,
-  plus the header comment and the `image.description` label.
+- [Dockerfile](../Dockerfile): `ARG WEBUI_IMAGE=ghcr.io/advplyr/audiobookshelf:NEW`
+  (except for v3.0.0+, where `Dockerfile` and `.github/workflows/release.yml`
+  intentionally retain `ghcr.io/advplyr/audiobookshelf:2.39.0` for the
+  lightweight static Vue UI while [Dockerfile.v3](../Dockerfile.v3) bumps
+  `V3_WEBUI_IMAGE` to `ghcr.io/advplyr/audiobookshelf:NEW` for the Next.js React
+  UI), plus the header comment and the `image.description` label.
 - [.github/workflows/release.yml](../.github/workflows/release.yml): the
   `docker create` image used for `-tags embedui`, the step name, and the
   release notes text.

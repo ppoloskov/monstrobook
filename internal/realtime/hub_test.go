@@ -24,6 +24,7 @@ import (
 	"monstrobook/internal/auth"
 	"monstrobook/internal/config"
 	absdb "monstrobook/internal/db"
+	"monstrobook/internal/events"
 	"monstrobook/internal/item"
 	"monstrobook/internal/testassert"
 )
@@ -710,4 +711,69 @@ func TestMaxPayloadBytesEnforced(t *testing.T) {
 
 	expectClosed(t, ws)
 	srv.waitDisconnect(t, id)
+}
+
+func TestBroadcastsFilterTasksDownloadsAndScopedEvents(t *testing.T) {
+	srv := testServer(t)
+	conns := map[string]*websocket.Conn{}
+	for _, who := range []string{"alice", "bob", "admin"} {
+		ws, _ := connect(t, srv.url)
+		login(t, ws, "tok-"+who)
+		conns[who] = ws
+	}
+	m := mark(srv)
+	for _, ws := range conns {
+		collect(t, ws, "", m)
+	}
+
+	lib1 := "lib-1"
+	dlAllowed := item.EpisodeDownload{ID: "dl-ok", LibraryItemID: "pod-1", LibraryID: &lib1}.WithTags([]string{"mystery"})
+	dlExplicit := item.EpisodeDownload{ID: "dl-exp", LibraryItemID: "pod-2", LibraryID: &lib1, PodcastExplicit: true}.WithTags([]string{"mystery"})
+	dlOtherTag := item.EpisodeDownload{ID: "dl-tag", LibraryItemID: "pod-3", LibraryID: &lib1}.WithTags([]string{"other"})
+	cleared := item.ScopeEvent(item.Access{LibraryID: lib1, Tags: []string{"mystery"}}, "pod-1")
+
+	scanLib1 := events.NewTask("t-scan", "library-scan", map[string]string{"libraryId": lib1}).ForLibrary(lib1)
+	embedTask := events.NewTask("t-embed", "embed-metadata", map[string]string{"libraryItemId": "i1"}).ForAdmin()
+	opmlTask := events.NewTask("t-opml", "opml-import", struct{}{}).ForAdmin()
+	dlTaskOK := events.NewTask("t-dl-ok", "download-podcast-episode", map[string]string{"libraryId": lib1}).ForItem(lib1, false, []string{"mystery"})
+	dlTaskExp := events.NewTask("t-dl-exp", "download-podcast-episode", map[string]string{"libraryId": lib1}).ForItem(lib1, true, []string{"mystery"})
+	authorEv := scopedPayload{lib1}
+
+	cases := []struct {
+		name            string
+		event           string
+		payload         any
+		alice, bob, adm bool
+		wantJSON        string
+	}{
+		{"episode_download allowed", "episode_download_queued", dlAllowed, true, false, true, ""},
+		{"episode_download explicit denied", "episode_download_started", dlExplicit, false, false, true, ""},
+		{"episode_download tag denied", "episode_download_finished", dlOtherTag, false, false, true, ""},
+		{"queue_cleared delivers item id string", "episode_download_queue_cleared", cleared, true, false, true, `"pod-1"`},
+		{"library-scan task", "task_started", scanLib1, true, false, true, ""},
+		{"embed-metadata admin-only task", "task_started", embedTask, false, false, true, ""},
+		{"opml-import admin-only task", "task_finished", opmlTask, false, false, true, ""},
+		{"podcast download task allowed", "task_started", dlTaskOK, true, false, true, ""},
+		{"podcast download task explicit denied", "task_finished", dlTaskExp, false, false, true, ""},
+		{"libraryScoped author/series event", "author_added", authorEv, true, false, true, ""},
+	}
+
+	for _, tc := range cases {
+		srv.hub.Emit(events.AllUsers, tc.event, tc.payload)
+		m := mark(srv)
+		for who, want := range map[string]bool{"alice": tc.alice, "bob": tc.bob, "admin": tc.adm} {
+			got := collect(t, conns[who], tc.event, m)
+			if want && len(got) != 1 {
+				t.Errorf("%s: %s got %d %s events, want 1", tc.name, who, len(got), tc.event)
+				continue
+			}
+			if !want && len(got) != 0 {
+				t.Errorf("%s: %s got unexpected %s event: %s", tc.name, who, tc.event, got[0].payload)
+				continue
+			}
+			if want && tc.wantJSON != "" && string(got[0].payload) != tc.wantJSON {
+				t.Errorf("%s: %s payload = %s, want %s", tc.name, who, got[0].payload, tc.wantJSON)
+			}
+		}
+	}
 }

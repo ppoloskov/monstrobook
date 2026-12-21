@@ -120,6 +120,10 @@ type authorEvent struct {
 	UpdatedAt int64  `json:"updatedAt"`
 }
 
+// EventLibraryID scopes author_added, author_updated, and series_added
+// broadcasts to users who can access the library.
+func (e authorEvent) EventLibraryID() string { return e.LibraryID }
+
 // authorExpandedEvent is Author.toOldJSONExpanded.
 type authorExpandedEvent struct {
 	authorEvent

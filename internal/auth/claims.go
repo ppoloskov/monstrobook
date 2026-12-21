@@ -10,8 +10,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-// Credential kinds, the "type" claim of TokenManager.js. Legacy user tokens
-// (users.token) have no type at all.
+// Credential kinds, the "type" claim of TokenManager.js.
 const (
 	typeAccess  = "access"
 	typeRefresh = "refresh"
@@ -29,11 +28,9 @@ var (
 )
 
 // Claims is the payload of every credential the server signs, in the layout
-// the TypeScript server (and so every stored token) uses: HS256 over one
-// secret. Access and refresh tokens carry the user and a jti, API keys carry
-// keyId and name, legacy user tokens carry only userId, username and iat.
-// Dates are the standard registered claims, so a missing exp means the token
-// does not expire.
+// the TypeScript server uses: HS256 over one secret. Access and refresh
+// tokens carry the user, jti and exp; API keys carry keyId and name (with
+// optional exp). Dates are the standard registered claims.
 type Claims struct {
 	jwt.RegisteredClaims
 	UserID   string `json:"userId,omitempty"`
@@ -45,13 +42,21 @@ type Claims struct {
 
 func (c Claims) isAPIKey() bool { return c.Type == typeAPI || c.Type == typeAPIKey }
 
+// isBearerAccess matches TokenManager.isBearerAccessTokenPayload: an access
+// token must carry type "access", a userId, and a non-zero exp.
+func (c Claims) isBearerAccess() bool {
+	return c.Type == typeAccess && c.UserID != "" && c.ExpiresAt != nil && c.ExpiresAt.Unix() > 0
+}
+
 // sign issues the HS256 token for claims.
 func sign(secret []byte, claims Claims) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(secret)
 }
 
 // parse verifies token at time now: signature, HS256 only, exp and nbf. A
-// token must name a user, except an API key, which names its key.
+// token must be a valid access token (type "access" with userId and non-zero
+// exp), a refresh token (type "refresh"), or an API key (with keyId). Legacy
+// typeless or non-expiring user tokens are rejected.
 func parse(secret []byte, token string, now time.Time) (Claims, error) {
 	var claims Claims
 	if token == "" {
@@ -59,13 +64,14 @@ func parse(secret []byte, token string, now time.Time) (Claims, error) {
 	}
 	_, err := jwt.NewParser(jwt.WithValidMethods([]string{"HS256"}), jwt.WithTimeFunc(func() time.Time { return now })).
 		ParseWithClaims(token, &claims, func(*jwt.Token) (any, error) { return secret, nil })
+	validKind := claims.isBearerAccess() || claims.Type == typeRefresh || (claims.isAPIKey() && claims.KeyID != "")
 	switch {
+	case err != nil && !errors.Is(err, jwt.ErrTokenExpired):
+		return Claims{}, fmt.Errorf("%w: %w", errInvalidToken, err)
+	case !validKind:
+		return Claims{}, errInvalidToken
 	case errors.Is(err, jwt.ErrTokenExpired):
 		return Claims{}, ErrExpired
-	case err != nil:
-		return Claims{}, fmt.Errorf("%w: %w", errInvalidToken, err)
-	case claims.UserID == "" && claims.Type != typeRefresh && !(claims.isAPIKey() && claims.KeyID != ""):
-		return Claims{}, fmt.Errorf("%w: no userId", errInvalidToken)
 	}
 	return claims, nil
 }
@@ -81,18 +87,6 @@ func (s *Service) sessionToken(kind, userID, username string, ttl time.Duration)
 		RegisteredClaims: jwt.RegisteredClaims{ID: jti, IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(ttl))},
 		UserID:           userID, Username: username, Type: kind,
 	})
-}
-
-// legacyToken issues the permanent user token stored in users.token: no type,
-// no exp.
-func (s *Service) legacyToken(userID, username string) (string, error) {
-	return sign(s.secret, Claims{RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(time.Now())}, UserID: userID, Username: username})
-}
-
-// LegacyToken is legacyToken for the user administration, which re-issues the
-// token of a renamed user.
-func (s *Service) LegacyToken(userID, username string) (string, error) {
-	return s.legacyToken(userID, username)
 }
 
 // apiKeyToken issues the bearer token of an API key; a zero expires never

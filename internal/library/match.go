@@ -79,7 +79,8 @@ func (h *Handler) matchLibraryItems(ctx context.Context, scope Scope) {
 		return
 	}
 	task := events.NewTask(ids.Must(), "library-match-all", matchTaskData{LibraryID: scope.ID}).
-		Titled(fmt.Sprintf("Matching books in %q", name), "MessageTaskMatchingBooksInLibrary", []string{name})
+		Titled(fmt.Sprintf("Matching books in %q", name), "MessageTaskMatchingBooksInLibrary", []string{name}).
+		ForLibrary(scope.ID)
 	task.ShowSuccess = true
 	h.emit.TaskStarted(task)
 	defer func() {

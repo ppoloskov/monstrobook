@@ -39,11 +39,43 @@ type EpisodeDownload struct {
 	EpisodeType         any     `json:"episodeType"`
 	PublishedAt         any     `json:"publishedAt"`
 	GUID                any     `json:"guid"`
+	tags                []string
 }
 
-// EventLibraryID scopes episode_download_* broadcasts to users who can access
-// the podcast's library.
-func (e EpisodeDownload) EventLibraryID() string { return db.Val(e.LibraryID) }
+// WithTags attaches the podcast's tags to the episode download view so
+// realtime broadcasts apply full item access checks.
+func (e EpisodeDownload) WithTags(tags []string) EpisodeDownload {
+	e.tags = slices.Clone(tags)
+	return e
+}
+
+// Access reports the podcast item's permission inputs so episode_download_*
+// broadcasts respect library, explicit content and tag permissions.
+func (e EpisodeDownload) Access() Access {
+	return Access{
+		LibraryID: db.Val(e.LibraryID),
+		Explicit:  e.PodcastExplicit,
+		Tags:      e.tags,
+	}
+}
+
+// ScopedEvent wraps a scalar/arbitrary Socket.IO payload with item access
+// rules so realtime delivers the inner payload only to users who can see the item.
+type ScopedEvent struct {
+	access  Access
+	payload any
+}
+
+// ScopeEvent wraps payload with item access rules for realtime broadcast filtering.
+func ScopeEvent(a Access, payload any) ScopedEvent {
+	return ScopedEvent{access: a, payload: payload}
+}
+
+// Access reports the item's permission inputs.
+func (e ScopedEvent) Access() Access { return e.access }
+
+// EventPayload returns the inner payload to deliver to permitted users.
+func (e ScopedEvent) EventPayload() any { return e.payload }
 
 // DownloadQueue reports a podcast item's episode downloads: the ones queued
 // and the one running now when it belongs to the item.

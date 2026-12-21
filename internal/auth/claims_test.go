@@ -36,11 +36,9 @@ func TestUpstreamAndGoVectorsVerify(t *testing.T) {
 	}{
 		{"go access", goAccessVector, "access", "jti-1", 1800003600, 1800000000},
 		{"go refresh", goRefreshVector, "refresh", "jti-2", 1802592000, 1800000000},
-		{"go legacy", goLegacyVector, "", "", 0, 1700000000},
 		{"go api key", goAPIKeyVector, "api", "", 1800003600, 1800000000},
 		{"ts access", tsAccessVector, "access", "jti-1", 1800003600, 1800000000},
 		{"ts refresh", tsRefreshVector, "refresh", "jti-2", 1802592000, 1800000000},
-		{"ts legacy", tsLegacyVector, "", "", 0, 1700000000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			claims, err := parse([]byte(vectorSecret), tc.token, vectorNow)
@@ -86,15 +84,21 @@ func TestParseRejectsBadTokens(t *testing.T) {
 	}{
 		{"expired at the boundary", goAccessVector, []byte(vectorSecret), time.Unix(1800003600, 0), ErrExpired},
 		{"expired API key", goAPIKeyVector, []byte(vectorSecret), time.Unix(1800003601, 0), ErrExpired},
+		{"go legacy typeless", goLegacyVector, []byte(vectorSecret), vectorNow, errInvalidToken},
+		{"ts legacy typeless", tsLegacyVector, []byte(vectorSecret), vectorNow, errInvalidToken},
+		{"access without exp", forge(t, "HS256", secret, map[string]any{"userId": "u", "username": "reader", "type": "access"}), secret, vectorNow, errInvalidToken},
+		{"access with zero exp", forge(t, "HS256", secret, map[string]any{"userId": "u", "username": "reader", "type": "access", "exp": 0}), secret, vectorNow, errInvalidToken},
+		{"expired typeless token", forge(t, "HS256", secret, map[string]any{"userId": "u", "exp": vectorNow.Unix() - 10}), secret, vectorNow, errInvalidToken},
+		{"unknown token type", forge(t, "HS256", secret, map[string]any{"userId": "u", "type": "other", "exp": vectorNow.Unix() + 100}), secret, vectorNow, errInvalidToken},
 		{"tampered payload", tampered, []byte(vectorSecret), vectorNow, errInvalidToken},
 		{"wrong secret", goAccessVector, secret, vectorNow, errInvalidToken},
 		{"alg none", forge(t, "none", nil, good), secret, vectorNow, errInvalidToken},
 		{"HS384", forge(t, "HS384", secret, good), secret, vectorNow, errInvalidToken},
 		{"empty", "", secret, vectorNow, errInvalidToken},
-		{"no userId", forge(t, "HS256", secret, map[string]any{"username": "reader"}), secret, vectorNow, errInvalidToken},
-		{"numeric userId", forge(t, "HS256", secret, map[string]any{"userId": 42}), secret, vectorNow, errInvalidToken},
-		{"string exp", forge(t, "HS256", secret, map[string]any{"userId": "u", "exp": "soon"}), secret, vectorNow, errInvalidToken},
-		{"not yet valid", forge(t, "HS256", secret, map[string]any{"userId": "u", "nbf": vectorNow.Unix() + 10}), secret, vectorNow, errInvalidToken},
+		{"no userId", forge(t, "HS256", secret, map[string]any{"username": "reader", "type": "access", "exp": vectorNow.Unix() + 100}), secret, vectorNow, errInvalidToken},
+		{"numeric userId", forge(t, "HS256", secret, map[string]any{"userId": 42, "type": "access", "exp": vectorNow.Unix() + 100}), secret, vectorNow, errInvalidToken},
+		{"string exp", forge(t, "HS256", secret, map[string]any{"userId": "u", "type": "access", "exp": "soon"}), secret, vectorNow, errInvalidToken},
+		{"not yet valid", forge(t, "HS256", secret, map[string]any{"userId": "u", "type": "access", "exp": vectorNow.Unix() + 100, "nbf": vectorNow.Unix() + 10}), secret, vectorNow, errInvalidToken},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := parse(tc.secret, tc.token, tc.now); !errors.Is(err, tc.want) {
@@ -112,16 +116,20 @@ func TestParseRejectsBadTokens(t *testing.T) {
 func TestIssuedTokensRoundTrip(t *testing.T) {
 	s := &Service{secret: []byte("secret")}
 	access, _ := s.sessionToken(typeAccess, "u", "reader", time.Hour)
-	legacy, _ := s.legacyToken("u", "reader")
+	refresh, _ := s.sessionToken(typeRefresh, "u", "reader", time.Hour)
 	key, _ := s.apiKeyToken("k", "name", time.Time{})
-	for token, want := range map[string]Claims{access: {Type: typeAccess, UserID: "u"}, legacy: {UserID: "u"}, key: {Type: typeAPI, KeyID: "k"}} {
+	for token, want := range map[string]Claims{
+		access:  {Type: typeAccess, UserID: "u"},
+		refresh: {Type: typeRefresh, UserID: "u"},
+		key:     {Type: typeAPI, KeyID: "k"},
+	} {
 		claims, err := parse(s.secret, token, time.Now())
 		if err != nil || claims.Type != want.Type || claims.UserID != want.UserID || claims.KeyID != want.KeyID {
 			t.Fatalf("claims = %+v, %v; want %+v", claims, err, want)
 		}
 	}
-	if c, _ := parse(s.secret, legacy, time.Now()); c.ExpiresAt != nil || c.IssuedAt == nil {
-		t.Fatalf("legacy token must have iat and no exp: %+v", c)
+	if c, _ := parse(s.secret, access, time.Now()); c.ExpiresAt == nil || c.IssuedAt == nil {
+		t.Fatalf("access token must have iat and exp: %+v", c)
 	}
 	if c, _ := parse(s.secret, key, time.Now()); c.ExpiresAt != nil {
 		t.Fatal("API key without expiry has an exp")

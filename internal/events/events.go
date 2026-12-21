@@ -3,7 +3,10 @@
 // realtime hub), and packages only see Emitter and Task.
 package events
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // Audience values understood by the delivery function behind an Emitter.
 const (
@@ -34,31 +37,65 @@ func (e Emitter) TaskStarted(t Task) { e.ToAll("task_started", t) }
 
 func (e Emitter) TaskFinished(t Task) { e.ToAll("task_finished", t) }
 
+// TaskScope holds non-serialized audience scope for task_started and
+// task_finished (upstream v3.0.0 TaskManager.userCanSeeTask).
+type TaskScope struct {
+	AdminOnly bool
+	LibraryID string
+	Item      bool // when true, apply item access (LibraryID, Explicit, Tags)
+	Explicit  bool
+	Tags      []string
+}
+
 // Task is the client's background-task record (server/objects/Task.js
 // toJSON), shared by the scanner, audio tools, library match and podcasts.
 // It is a value: an emitted copy is a snapshot that later changes do not reach.
 type Task struct {
-	ID              string   `json:"id"`
-	Action          string   `json:"action"`
-	Data            any      `json:"data"`
-	Title           string   `json:"title"`
-	TitleKey        string   `json:"titleKey"`
-	TitleSubs       []string `json:"titleSubs"`
-	Description     *string  `json:"description"`
-	DescriptionKey  *string  `json:"descriptionKey"`
-	DescriptionSubs []any    `json:"descriptionSubs"`
-	Error           *string  `json:"error"`
-	ErrorKey        *string  `json:"errorKey"`
-	ErrorSubs       []string `json:"errorSubs"`
-	ShowSuccess     bool     `json:"showSuccess"`
-	IsFailed        bool     `json:"isFailed"`
-	IsFinished      bool     `json:"isFinished"`
-	StartedAt       int64    `json:"startedAt"`
-	FinishedAt      *int64   `json:"finishedAt"`
+	ID              string    `json:"id"`
+	Action          string    `json:"action"`
+	Data            any       `json:"data"`
+	Title           string    `json:"title"`
+	TitleKey        string    `json:"titleKey"`
+	TitleSubs       []string  `json:"titleSubs"`
+	Description     *string   `json:"description"`
+	DescriptionKey  *string   `json:"descriptionKey"`
+	DescriptionSubs []any     `json:"descriptionSubs"`
+	Error           *string   `json:"error"`
+	ErrorKey        *string   `json:"errorKey"`
+	ErrorSubs       []string  `json:"errorSubs"`
+	ShowSuccess     bool      `json:"showSuccess"`
+	IsFailed        bool      `json:"isFailed"`
+	IsFinished      bool      `json:"isFinished"`
+	StartedAt       int64     `json:"startedAt"`
+	FinishedAt      *int64    `json:"finishedAt"`
+	Scope           TaskScope `json:"-"`
 }
 
 func NewTask(id, action string, data any) Task {
 	return Task{ID: id, Action: action, Data: data, StartedAt: time.Now().UnixMilli()}
+}
+
+// ForAdmin restricts non-admin users from receiving the task's socket events.
+func (t Task) ForAdmin() Task {
+	t.Scope = TaskScope{AdminOnly: true}
+	return t
+}
+
+// ForLibrary scopes the task's socket events to users who can access libraryID.
+func (t Task) ForLibrary(libraryID string) Task {
+	t.Scope = TaskScope{LibraryID: libraryID}
+	return t
+}
+
+// ForItem scopes the task's socket events to users who can access the item.
+func (t Task) ForItem(libraryID string, explicit bool, tags []string) Task {
+	t.Scope = TaskScope{
+		LibraryID: libraryID,
+		Item:      true,
+		Explicit:  explicit,
+		Tags:      slices.Clone(tags),
+	}
+	return t
 }
 
 // Titled sets the title and its translation key and substitutions.

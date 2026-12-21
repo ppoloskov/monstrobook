@@ -271,8 +271,10 @@ func TestClearQueueDropsWaitingDownloadsOnly(t *testing.T) {
 	testassert.RequireStatus(t,
 		r.serve(t, "trial-root", "GET", "/api/podcasts/"+testItem+"/clear-queue", ""),
 		200, "clear-queue")
-	if got := r.waitEvent(t, "episode_download_queue_cleared"); got != testItem {
-		t.Errorf("cleared payload = %v", got)
+	got := r.waitEvent(t, "episode_download_queue_cleared")
+	scoped, ok := got.(item.ScopedEvent)
+	if !ok || scoped.EventPayload() != testItem || scoped.Access().LibraryID != testLib {
+		t.Errorf("cleared payload = %#v", got)
 	}
 	if q, cur := r.h.EpisodeDownloads(testItem); len(q) != 0 || cur == nil {
 		t.Fatalf("after clear queued %+v current %+v", q, cur)
@@ -1498,4 +1500,46 @@ func TestCreatePodcastDownloadsCover(t *testing.T) {
 	if missingPod.CoverPath != nil {
 		t.Errorf("expected nil coverPath on failed cover download, got %q", *missingPod.CoverPath)
 	}
+}
+
+func TestDownloadEventsAndTasksCarryItemScope(t *testing.T) {
+	r, srv := newRig(t), newEpisodeServer(t)
+	r.sql(t, `UPDATE podcasts SET explicit=1, tags='["mystery","crime"]' WHERE id=?`, testPod)
+
+	ga := srv.gate("/a.wav")
+	r.download(t, srv, "A", "/a.wav", "B", "/b.wav")
+	srv.hit(t, "/a.wav")
+
+	taskRaw := r.waitEvent(t, "task_started")
+	task, ok := taskRaw.(events.Task)
+	if !ok {
+		t.Fatalf("task_started payload = %T, want events.Task", taskRaw)
+	}
+	if !task.Scope.Item || task.Scope.LibraryID != testLib || !task.Scope.Explicit || !slices.Equal(task.Scope.Tags, []string{"mystery", "crime"}) {
+		t.Fatalf("task Scope = %+v", task.Scope)
+	}
+
+	queuedRaw := r.waitEvent(t, "episode_download_queued")
+	queued, ok := queuedRaw.(item.EpisodeDownload)
+	if !ok {
+		t.Fatalf("episode_download_queued payload = %T, want item.EpisodeDownload", queuedRaw)
+	}
+	if a := queued.Access(); a.LibraryID != testLib || !a.Explicit || !slices.Equal(a.Tags, []string{"mystery", "crime"}) {
+		t.Fatalf("queued Access() = %+v", a)
+	}
+
+	testassert.RequireStatus(t,
+		r.serve(t, "trial-root", "GET", "/api/podcasts/"+testItem+"/clear-queue", ""),
+		200, "clear-queue")
+	clearedRaw := r.waitEvent(t, "episode_download_queue_cleared")
+	cleared, ok := clearedRaw.(item.ScopedEvent)
+	if !ok || cleared.EventPayload() != testItem {
+		t.Fatalf("cleared payload = %#v", clearedRaw)
+	}
+	if a := cleared.Access(); a.LibraryID != testLib || !a.Explicit || !slices.Equal(a.Tags, []string{"mystery", "crime"}) {
+		t.Fatalf("cleared Access() = %+v", a)
+	}
+
+	close(ga)
+	r.idle(t)
 }

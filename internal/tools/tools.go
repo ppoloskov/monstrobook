@@ -180,13 +180,17 @@ func (h *Handler) hasItemLocked(itemID string) bool {
 }
 
 func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) error {
+	isAdmin := auth.User(r.Context()).IsAdmin()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	reply := tasksReply{Tasks: []events.Task{}}
 	for _, j := range h.running {
+		if !isAdmin && (j.Action == "embed-metadata" || j.Action == "encode-m4b") {
+			continue
+		}
 		reply.Tasks = append(reply.Tasks, j.Task)
 	}
-	if slices.Contains(strings.Split(r.URL.Query().Get("include"), ","), "queue") {
+	if isAdmin && slices.Contains(strings.Split(r.URL.Query().Get("include"), ","), "queue") {
 		reply.Queued = &queuedData{EmbedMetadata: []taskData{}}
 		for _, j := range h.queued {
 			reply.Queued.EmbedMetadata = append(reply.Queued.EmbedMetadata, j.data)

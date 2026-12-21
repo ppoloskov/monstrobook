@@ -81,8 +81,7 @@ type localResult struct {
 	Success        bool    `json:"success"`
 	ProgressSynced *bool   `json:"progressSynced,omitempty"`
 	Error          string  `json:"error,omitempty"`
-	StatusCode     int     `json:"statusCode,omitempty"` // 403 for another user's session (v2.39.0)
-	forbidden      bool
+	StatusCode     int     `json:"statusCode,omitempty"` // 403 for inaccessible item or another user's session
 }
 
 // looseUnmarshal decodes JSON into v, leaving values of the wrong type zero
@@ -119,10 +118,7 @@ func (h *Handler) localSync(w http.ResponseWriter, r *http.Request, user *auth.P
 		return err
 	}
 	if res := h.syncLocal(r, user, upload, device); res.Error != "" {
-		if res.forbidden {
-			return httpx.Forbidden()
-		}
-		return httpx.Error(http.StatusInternalServerError, res.Error)
+		return httpx.Error(cmp.Or(res.StatusCode, http.StatusInternalServerError), res.Error)
 	}
 	return ok(w)
 }
@@ -189,15 +185,13 @@ func (h *Handler) syncLocal(r *http.Request, user *auth.Principal, upload localS
 	}
 	failForbidden := func(message string, err error) localResult {
 		res := fail(message, err)
-		res.forbidden = true
+		res.StatusCode = http.StatusForbidden
 		return res
 	}
 	// Another user's session is refused unless the user is an admin; the result
 	// carries upstream's statusCode and error (PlaybackSessionManager.js:207).
 	notOwner := func(err error) localResult {
-		res := failForbidden("Unauthorized", err)
-		res.StatusCode = http.StatusForbidden
-		return res
+		return failForbidden("Unauthorized", err)
 	}
 	m, err := h.loadMedia(ctx, upload.LibraryItemID, upload.EpisodeID)
 	if err != nil {
@@ -205,7 +199,7 @@ func (h *Handler) syncLocal(r *http.Request, user *auth.Principal, upload localS
 	}
 	access := m.item.Access()
 	if !user.CanAccessItem(access.LibraryID, access.Explicit, access.Tags) {
-		return failForbidden("Access denied", errors.New("user cannot access item"))
+		return failForbidden("User does not have access to this library item", errors.New("user cannot access item"))
 	}
 	var library db.Library
 	if err = h.db.Get(ctx, &library, `SELECT * FROM libraries WHERE id = ?`, db.Val(m.item.LibraryID)); err != nil {

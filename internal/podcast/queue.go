@@ -38,6 +38,7 @@ type download struct {
 	libraryID                        *string
 	podcastTitle                     *string
 	podcastExplicit                  bool
+	podcastTags                      []string
 	episode                          feedEpisode
 	auto                             bool
 	createdAt, startedAt, finishedAt int64
@@ -54,7 +55,7 @@ func (d *download) view() item.EpisodeDownload {
 	out := item.EpisodeDownload{ID: d.id, EpisodeDisplayTitle: &title, URL: d.url, LibraryItemID: d.itemID, IsFinished: d.finished, Failed: d.failed,
 		AppendRandomID: d.appendID, CreatedAt: d.createdAt, PodcastTitle: d.podcastTitle, PodcastExplicit: d.podcastExplicit, Season: d.episode.Season,
 		Episode: d.episode.Episode, EpisodeType: cmp.Or(d.episode.EpisodeType, "full"), PublishedAt: d.episode.PublishedAt, GUID: d.episode.GUID,
-		LibraryID: d.libraryID}
+		LibraryID: d.libraryID}.WithTags(d.podcastTags)
 	if d.startedAt != 0 {
 		out.StartedAt = &d.startedAt
 	}
@@ -72,7 +73,8 @@ func (d *download) task() events.Task {
 		LibraryItemID string `json:"libraryItemId"`
 	}{LibraryID: db.Val(d.libraryID), LibraryItemID: d.itemID}).
 		Titled("Downloading episode", "MessageDownloadingEpisode", nil).
-		Described(`Downloading episode "`+title+`".`, "MessageTaskDownloadingEpisodeDescription", title)
+		Described(`Downloading episode "`+title+`".`, "MessageTaskDownloadingEpisodeDescription", title).
+		ForItem(db.Val(d.libraryID), d.podcastExplicit, d.podcastTags)
 	t.StartedAt = d.startedAt
 	return t
 }
@@ -96,6 +98,7 @@ func (h *Handler) enqueue(it *item.Item, episodes []feedEpisode, auto bool) erro
 			libraryID:       it.LibraryID,
 			podcastTitle:    it.Podcast.Title,
 			podcastExplicit: bool(it.Podcast.Explicit),
+			podcastTags:     slices.Clone(it.Podcast.Tags.V),
 			episode:         episode,
 			url:             link,
 			auto:            auto,
@@ -157,6 +160,7 @@ func (h *Handler) downloadOne(d *download) error {
 	d.libraryID = it.LibraryID
 	d.podcastTitle = it.Podcast.Title
 	d.podcastExplicit = bool(it.Podcast.Explicit)
+	d.podcastTags = slices.Clone(it.Podcast.Tags.V)
 	h.mu.Unlock()
 
 	unignore := h.ignoreWatch(db.Val(it.Path))
@@ -434,10 +438,28 @@ func (h *Handler) EpisodeDownloads(libraryItemID string) (queued []item.EpisodeD
 // download finishes.
 func (h *Handler) clear(itemID string) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	var access item.Access
+	found := false
+	for _, d := range h.queue {
+		if d.itemID == itemID {
+			access = item.Access{LibraryID: db.Val(d.libraryID), Explicit: d.podcastExplicit, Tags: slices.Clone(d.podcastTags)}
+			found = true
+			break
+		}
+	}
 	before := len(h.queue)
 	h.queue = slices.DeleteFunc(h.queue, func(d *download) bool { return d.itemID == itemID })
-	if len(h.queue) != before {
-		h.emit.ToAdmins("episode_download_queue_cleared", itemID)
+	cleared := len(h.queue) != before
+	h.mu.Unlock()
+	if !cleared {
+		return
 	}
+	if h.db != nil {
+		if it, err := h.load(h.ctx, itemID); err == nil {
+			access = it.Access()
+		}
+	} else if !found {
+		return
+	}
+	h.emit.ToAll("episode_download_queue_cleared", item.ScopeEvent(access, itemID))
 }

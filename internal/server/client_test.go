@@ -22,7 +22,7 @@ func TestClientHandlerFallbackAndOverride(t *testing.T) {
 	}
 
 	// Nonexistent disk root falls back to embedded UI.
-	h := clientHandler(filepath.Join(t.TempDir(), "does-not-exist"))
+	h := clientHandler(filepath.Join(t.TempDir(), "does-not-exist"), "")
 
 	for _, tc := range []struct {
 		path string
@@ -46,7 +46,7 @@ func TestClientHandlerFallbackAndOverride(t *testing.T) {
 	dir := t.TempDir()
 	testassert.NoError(t, os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>disk</html>"), 0o600))
 	rec := httptest.NewRecorder()
-	clientHandler(dir).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	clientHandler(dir, "").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusOK || rec.Body.String() != "<html>disk</html>" {
 		t.Fatalf("disk override: status %d body %q", rec.Code, rec.Body.String())
 	}
@@ -54,6 +54,46 @@ func TestClientHandlerFallbackAndOverride(t *testing.T) {
 	// Nil embedded FS + nonexistent root serves 404.
 	webui.FS = nil
 	rec = httptest.NewRecorder()
-	clientHandler("").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	clientHandler("", "").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	testassert.RequireStatus(t, rec, http.StatusNotFound, "empty clientHandler")
+}
+
+func TestClientHandlerLegacyV3FeedLinks(t *testing.T) {
+	files := fstest.MapFS{
+		"index.html": {Data: []byte("<html>vue</html>")},
+	}
+	direct := clientHandlerFS(files, "")
+	withBase := basePath("/audiobookshelf")(cleanPath(clientHandlerFS(files, "/audiobookshelf")))
+
+	for _, tc := range []struct {
+		name     string
+		handler  http.Handler
+		method   string
+		path     string
+		wantCode int
+		wantLoc  string
+	}{
+		{"item without base", direct, http.MethodGet, "/library/lib-1/item/item-1", http.StatusFound, "/item/item-1"},
+		{"item HEAD without base", direct, http.MethodHead, "/library/lib-1/item/item-1", http.StatusFound, "/item/item-1"},
+		{"collection without base", direct, http.MethodGet, "/library/lib-1/collection/col-1", http.StatusFound, "/collection/col-1"},
+		{"item with base", withBase, http.MethodGet, "/audiobookshelf/library/lib-1/item/item-1", http.StatusFound, "/audiobookshelf/item/item-1"},
+		{"item with base trailing slash and query", withBase, http.MethodGet, "/audiobookshelf/library/lib-1/item/item-1/?t=10", http.StatusFound, "/audiobookshelf/item/item-1?t=10"},
+		{"collection with base", withBase, http.MethodGet, "/audiobookshelf/library/lib-1/collection/col-1", http.StatusFound, "/audiobookshelf/collection/col-1"},
+		{"item without base on base-enabled router", withBase, http.MethodGet, "/library/lib-1/item/item-1", http.StatusFound, "/item/item-1"},
+		{"bookshelf untouched", withBase, http.MethodGet, "/audiobookshelf/library/lib-1/bookshelf", http.StatusOK, ""},
+		{"series untouched", withBase, http.MethodGet, "/audiobookshelf/library/lib-1/series/ser-1", http.StatusOK, ""},
+		{"vue item untouched", withBase, http.MethodGet, "/audiobookshelf/item/item-1", http.StatusOK, ""},
+		{"POST not redirected", direct, http.MethodPost, "/library/lib-1/item/item-1", http.StatusNotFound, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tc.handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+			testassert.RequireStatus(t, rec, tc.wantCode, "%s %s", tc.method, tc.path)
+			if tc.wantLoc != "" {
+				if got := rec.Header().Get("Location"); got != tc.wantLoc {
+					t.Fatalf("Location = %q, want %q", got, tc.wantLoc)
+				}
+			}
+		})
+	}
 }

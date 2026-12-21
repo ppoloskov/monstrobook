@@ -174,6 +174,9 @@ func TestCancelEncode(t *testing.T) {
 	if tasks, _ := r.tasks(""); len(tasks) != 1 || tasks[0]["action"] != "encode-m4b" {
 		t.Fatalf("running %v", tasks)
 	}
+	if w := r.call("listener", "GET", "/api/tasks?include=queue", ""); w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"tasks":[]}` {
+		t.Fatalf("encode tasks as non-admin: %d %s", w.Code, w.Body)
+	}
 	if w := r.call("root", "POST", "/api/tools/item/item-1/encode-m4b", ""); w.Code != 400 || !strings.Contains(w.Body.String(), "already processing") {
 		t.Fatalf("second encode: %d %s", w.Code, w.Body)
 	}
@@ -203,6 +206,9 @@ func TestEmbedQueueAndMetadata(t *testing.T) {
 	testassert.RequireStatus(t, r.call("root", "POST", "/api/tools/item/item-2/embed-metadata", ""), 400, "duplicate")
 	if tasks, queued := r.tasks("?include=queue"); len(tasks) != 1 || len(queued) != 1 {
 		t.Fatalf("running %d, queued %d", len(tasks), len(queued))
+	}
+	if w := r.call("listener", "GET", "/api/tasks?include=queue", ""); w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"tasks":[]}` {
+		t.Fatalf("embed tasks/queue as non-admin: %d %s", w.Code, w.Body)
 	}
 	if _, queued := r.tasks(""); queued != nil {
 		t.Fatalf("queue listed without include=queue: %v", queued)

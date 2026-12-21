@@ -114,11 +114,14 @@ func TestFeedOpenListPublicRefresh(t *testing.T) {
 		403, "non-admin open")
 	testassert.RequireStatus(t, e.do(rootID, "POST", "/api/feeds/item/"+itemMid+"/open", body, nil), 200, "open")
 	testassert.RequireStatus(t, e.do(rootID, "POST", "/api/feeds/item/"+itemMid+"/open", body, nil), 400, "duplicate slug")
-	if w := e.do(rootID, "GET", "/api/feeds", "", nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"slug":"mid"`) {
+	var itemLibID string
+	testassert.NoError(t, e.d.Get(t.Context(), &itemLibID, `SELECT libraryId FROM libraryItems WHERE id = ?`, itemMid))
+	wantSiteURL := "/library/" + itemLibID + "/item/" + itemMid
+	if w := e.do(rootID, "GET", "/api/feeds", "", nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"slug":"mid"`) || !strings.Contains(w.Body.String(), `"link":"`+wantSiteURL+`"`) {
 		t.Fatalf("list = %d %s", w.Code, w.Body)
 	}
 	xml := e.do("", "GET", "/feed/mid", "", nil)
-	if xml.Code != 200 || !strings.Contains(xml.Body.String(), "<title><![CDATA[The Middle]]></title>") || !strings.Contains(xml.Body.String(), "http://abs.example/feed/mid/item/") {
+	if xml.Code != 200 || !strings.Contains(xml.Body.String(), "<title><![CDATA[The Middle]]></title>") || !strings.Contains(xml.Body.String(), "http://abs.example/feed/mid/item/") || !strings.Contains(xml.Body.String(), "<link>http://abs.example"+wantSiteURL+"</link>") {
 		t.Fatalf("feed = %d %s", xml.Code, xml.Body)
 	}
 	var episode string
@@ -548,5 +551,42 @@ func TestWriteEpisodesDuplicateFilePath(t *testing.T) {
 			}
 			seen[r.ID] = true
 		}
+	}
+}
+
+func TestFeedSiteURLCollectionAndSeries(t *testing.T) {
+	e := newEnv(t)
+	var libID string
+	testassert.NoError(t, e.d.Get(t.Context(), &libID, `SELECT libraryId FROM libraryItems WHERE id = ?`, itemMid))
+	now := db.Now()
+	const colID = "11111111-1111-4111-8111-111111111111"
+	const serID = "22222222-2222-4222-8222-222222222222"
+	e.exec(`INSERT INTO collections(id, name, libraryId, createdAt, updatedAt) VALUES(?, 'Test Collection', ?, ?, ?)`, colID, libID, now, now)
+	e.exec(`INSERT INTO collectionBooks(id, collectionId, bookId, "order", createdAt) VALUES('cb-1', ?, ?, 1, ?)`, colID, bookMid, now)
+	e.exec(`INSERT INTO series(id, name, libraryId, createdAt, updatedAt) VALUES(?, 'Test Series', ?, ?, ?)`, serID, libID, now, now)
+	e.exec(`INSERT INTO bookSeries(id, seriesId, bookId, sequence, createdAt) VALUES('bs-1', ?, ?, '1', ?)`, serID, bookMid, now)
+
+	testassert.RequireStatus(t, e.do(rootID, "POST", "/api/feeds/collection/"+colID+"/open", `{"serverAddress":"https://abs.example","slug":"col-slug"}`, nil), 200, "open collection feed")
+	testassert.RequireStatus(t, e.do(rootID, "POST", "/api/feeds/series/"+serID+"/open", `{"serverAddress":"https://abs.example","slug":"ser-slug"}`, nil), 200, "open series feed")
+
+	wantCol := "/library/" + libID + "/collection/" + colID
+	wantSer := "/library/" + libID + "/series/" + serID
+
+	feedsResp := e.do(rootID, "GET", "/api/feeds", "", nil)
+	testassert.RequireStatus(t, feedsResp, 200, "list feeds")
+	if !strings.Contains(feedsResp.Body.String(), `"link":"`+wantCol+`"`) {
+		t.Fatalf("missing collection siteURL %q in %s", wantCol, feedsResp.Body.String())
+	}
+	if !strings.Contains(feedsResp.Body.String(), `"link":"`+wantSer+`"`) {
+		t.Fatalf("missing series siteURL %q in %s", wantSer, feedsResp.Body.String())
+	}
+
+	colXML := e.do("", "GET", "/feed/col-slug", "", nil)
+	if colXML.Code != 200 || !strings.Contains(colXML.Body.String(), "<link>http://abs.example"+wantCol+"</link>") {
+		t.Fatalf("collection RSS = %d %s", colXML.Code, colXML.Body.String())
+	}
+	serXML := e.do("", "GET", "/feed/ser-slug", "", nil)
+	if serXML.Code != 200 || !strings.Contains(serXML.Body.String(), "<link>http://abs.example"+wantSer+"</link>") {
+		t.Fatalf("series RSS = %d %s", serXML.Code, serXML.Body.String())
 	}
 }

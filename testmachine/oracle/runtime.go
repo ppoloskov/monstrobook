@@ -175,8 +175,9 @@ func resolveNodeBinary() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("inspect node version (%s): %w", node, err)
 	}
-	if !strings.HasPrefix(string(version), "v22.") {
-		return "", fmt.Errorf("pinned Node 22 runtime required, got %s", strings.TrimSpace(string(version)))
+	ver := strings.TrimSpace(string(version))
+	if !strings.HasPrefix(ver, "v22.") && !strings.HasPrefix(ver, "v24.") {
+		return "", fmt.Errorf("Node 22 or 24 runtime required, got %s", ver)
 	}
 	return node, nil
 }
@@ -842,8 +843,13 @@ func runtimeEnvironment(upstream, dir string) ([]string, error) {
 		"NODE_ENV=production",
 		"ROUTER_BASE_PATH=/audiobookshelf",
 		"SSRF_REQUEST_FILTER_WHITELIST=127.0.0.1",
-		"ABS_GO_CLIENT_PATH="+filepath.Join(upstream, "client/dist"),
 	)
+	if info, err := os.Stat(filepath.Join(upstream, "client", "dist")); err == nil && info.IsDir() {
+		env = append(env, "ABS_GO_CLIENT_PATH="+filepath.Join(upstream, "client", "dist"))
+	}
+	if info, err := os.Stat(filepath.Join(upstream, "client-react")); err == nil && info.IsDir() {
+		env = append(env, "REACT_CLIENT_PATH="+filepath.Join(upstream, "client-react"))
+	}
 	for _, tool := range []struct{ key, name string }{
 		{"FFMPEG_PATH", "ffmpeg"},
 		{"FFPROBE_PATH", "ffprobe"},

@@ -136,7 +136,7 @@ func TestOIDCWebFlowSignsInAndMapsGroups(t *testing.T) {
 	query, cookies := startWeb(t, mux, p)
 	w := callbackWith(t, mux, query.Get("state"), cookies)
 	target, _ := url.Parse(w.Header().Get("Location"))
-	if w.Code != http.StatusFound || target.Path != "/login" || target.Query().Get("setToken") == "" || target.Query().Get("accessToken") == "" {
+	if w.Code != http.StatusFound || target.Path != "/login" || target.Query().Has("setToken") || target.Query().Get("accessToken") == "" {
 		t.Fatalf("callback = %d %q", w.Code, w.Header().Get("Location"))
 	}
 	if kind := count(t, d, `SELECT COUNT(*) FROM users WHERE id = ? AND type = 'admin'`, listenerID); kind != 1 || count(t, d, `SELECT COUNT(*) FROM sessions WHERE userId = ?`, listenerID) != 1 {
@@ -684,7 +684,7 @@ func TestOIDCWebFlowIgnoresStaleAuthMethodCookie(t *testing.T) {
 			query, cookies := startWeb(t, mux, p)
 			cookies = append(cookies, &http.Cookie{Name: "auth_method", Value: stale})
 			w := callbackWith(t, mux, query.Get("state"), cookies)
-			if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "/login?setToken=") {
+			if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "/login?accessToken=") {
 				t.Fatalf("got %d %q (body=%s), want 302 web redirect", w.Code, w.Header().Get("Location"), w.Body.String())
 			}
 		})
@@ -725,7 +725,7 @@ func TestOIDCMobileStateCollisionRejectedAndTTLAligned(t *testing.T) {
 	}
 	p.userinfo = `{"sub":"sub-1"}`
 	webRes := callbackWith(t, mux, webState, webCookies)
-	if webRes.Code != http.StatusFound || !strings.HasPrefix(webRes.Header().Get("Location"), "/login?setToken=") {
+	if webRes.Code != http.StatusFound || !strings.HasPrefix(webRes.Header().Get("Location"), "/login?accessToken=") {
 		t.Fatalf("original web flow after failed mobile collision = %d %q", webRes.Code, webRes.Header().Get("Location"))
 	}
 

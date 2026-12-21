@@ -4,13 +4,13 @@ on:
   workflow_call:
     inputs:
       run_oracle:
-        description: Run the full Twin-Server Differential Oracle (TS v2.39.0 vs Go)
+        description: Run the full Twin-Server Differential Oracle (TS v3.0.0 vs Go)
         type: boolean
         default: false
   workflow_dispatch:
     inputs:
       run_oracle:
-        description: Run the full Twin-Server Differential Oracle (TS v2.39.0 vs Go)
+        description: Run the full Twin-Server Differential Oracle (TS v3.0.0 vs Go)
         type: boolean
         default: true
 
@@ -34,20 +34,21 @@ jobs:
           nix develop --command bash -euo pipefail -c '
             node --test testmachine/scripts/verify-coverage.test.mjs
           '
-      - name: Fetch pinned upstream TS v2.39.0
+      - name: Fetch pinned upstream TS v3.0.0
         if: inputs.run_oracle
         uses: actions/checkout@v4
         with:
           repository: advplyr/audiobookshelf
-          ref: 1430c9fc642d586ff91c8d4cbed20aab2c47e473
+          ref: b92e7516cdc9c865a2ba6d8b19b3042155ae3fda
           path: .oracle-upstream
       - name: Install upstream dependencies
         if: inputs.run_oracle
         run: |
           nix develop --command bash -euo pipefail -c '
             npm ci --prefix .oracle-upstream
+            npm --prefix .oracle-upstream run fetch-client
           '
-      - name: Twin-Server Differential Oracle (TS v2.39.0 vs Go + bidirectional rollback)
+      - name: Twin-Server Differential Oracle (TS v3.0.0 vs Go + bidirectional rollback)
         if: inputs.run_oracle
         run: |
           nix develop --command bash -euo pipefail -c '

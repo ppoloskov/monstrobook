@@ -20,6 +20,7 @@ import (
 	"monstrobook/internal/httpx"
 	"monstrobook/internal/settings"
 
+	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 
 	"monstrobook/internal/testassert"
@@ -240,7 +241,19 @@ func TestAuthenticate(t *testing.T) {
 	s, d, mux := newService(t, nil)
 	access, refresh := loginTokens(t, mux)
 	user, _ := s.userByID(t.Context(), listenerID)
-	legacy, _ := s.legacyToken(listenerID, db.Val(user.Username))
+	legacy, err := sign(s.secret, Claims{
+		RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(time.Now())},
+		UserID:           listenerID,
+		Username:         db.Val(user.Username),
+	})
+	testassert.NoError(t, err)
+	noExpAccess, err := sign(s.secret, Claims{
+		RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(time.Now())},
+		UserID:           listenerID,
+		Username:         db.Val(user.Username),
+		Type:             typeAccess,
+	})
+	testassert.NoError(t, err)
 	check := func(label, token string, want bool) {
 		t.Helper()
 		r := httptest.NewRequest("GET", "/api/me", nil)
@@ -251,7 +264,8 @@ func TestAuthenticate(t *testing.T) {
 		}
 	}
 	check("access token", access, true)
-	check("legacy users.token", legacy, true)
+	check("legacy typeless token", legacy, false)
+	check("access token without exp", noExpAccess, false)
 	check("refresh token", refresh, false)
 	check("garbage", "garbage", false)
 	r := httptest.NewRequest("GET", "/api/me?token="+access, nil)
@@ -260,17 +274,54 @@ func TestAuthenticate(t *testing.T) {
 	}
 	// Tokens minted before the id migration carry the old id.
 	mustExec(t, d, `UPDATE users SET extraData = '{"oldUserId":"old-1"}' WHERE id = ?`, listenerID)
-	old, _ := s.legacyToken("old-1", "x")
+	old, err := s.sessionToken(typeAccess, "old-1", "x", time.Hour)
+	testassert.NoError(t, err)
 	check("old user id", old, true)
 	mustExec(t, d, `UPDATE users SET isActive = 0 WHERE id = ?`, listenerID)
 	check("inactive user", access, false)
-	// The middleware answers 401 without a principal and passes one with.
+	// The middleware answers 401 without a principal and with a legacy token, and passes a valid access token.
 	handler := s.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if User(r.Context()) == nil {
 			t.Error("no principal in the context")
 		}
 	}))
 	testassert.RequireStatus(t, send(handler, "GET", "/x", "", nil), 401, "middleware without a token")
+	testassert.RequireStatus(t, send(handler, "GET", "/x", "", map[string]string{"Authorization": "Bearer " + legacy}), 401, "middleware with a legacy token")
+	testassert.RequireStatus(t, send(handler, "GET", "/x", "", map[string]string{"Authorization": "Bearer " + noExpAccess}), 401, "middleware with exp-less access token")
+}
+
+func TestCreateUserLeavesTokenNullAndViewOmitsToken(t *testing.T) {
+	s, d, mux := newService(t, nil)
+	created, err := s.CreateUser(t.Context(), NewUser{
+		Username: "no-legacy-token",
+		Type:     "user",
+		Active:   true,
+	})
+	testassert.NoError(t, err)
+	if created.Token != nil {
+		t.Fatalf("CreateUser returned non-nil Token %q", *created.Token)
+	}
+	var nullCount int
+	testassert.NoError(t, d.Get(t.Context(), &nullCount, `SELECT COUNT(*) FROM users WHERE id = ? AND token IS NULL`, created.ID))
+	if nullCount != 1 {
+		t.Fatalf("expected users.token IS NULL in SQLite for created user %s", created.ID)
+	}
+	raw, err := json.Marshal(ViewOf(created))
+	testassert.NoError(t, err)
+	var viewDoc map[string]any
+	testassert.NoError(t, json.Unmarshal(raw, &viewDoc))
+	if _, hasToken := viewDoc["token"]; hasToken {
+		t.Fatalf("userView must omit token, got %s", raw)
+	}
+	w := send(mux, "POST", "/login", `{"username":"trial-listener","password":"shelf"}`, nil)
+	testassert.RequireStatus(t, w, 200, "login")
+	var loginDoc struct {
+		User map[string]any `json:"user"`
+	}
+	testassert.NoError(t, json.Unmarshal(w.Body.Bytes(), &loginDoc))
+	if _, hasToken := loginDoc.User["token"]; hasToken {
+		t.Fatalf("login user payload must omit token, got %s", w.Body)
+	}
 }
 
 func TestAPIKeyLifecycle(t *testing.T) {
