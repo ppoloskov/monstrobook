@@ -184,9 +184,11 @@ rewrite (`git log 7051b3e5..HEAD`).
 
 Upstream v2.39.0 behaviour that Go now follows (client-visible):
 
-- Failed local logins share one server-wide limit (no client-IP key) and only
-  failed requests count; refresh and OpenID routes are not limited. Failed
-  `PATCH /api/me/password` requests are limited per user.
+- Only failed local logins count towards the limit; refresh and OpenID routes
+  are not limited. Failed `PATCH /api/me/password` requests are limited per
+  user. Deliberate difference: upstream moved failed logins into one
+  server-wide bucket, so anyone can lock out every local login. Go keeps the
+  limit per client IP.
 - `POST /api/upload` refuses to replace an existing file (409
   `UPLOAD_PATH_EXISTS`) unless the form sets `overwrite` and the user may update
   and delete; adding files to an existing folder needs the update permission.

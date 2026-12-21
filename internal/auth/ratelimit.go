@@ -159,14 +159,12 @@ func (l *limiter) limit(w http.ResponseWriter, r *http.Request, key, message str
 	return err
 }
 
-// localLoginKey is the one process-wide bucket of failed local logins:
-// upstream no longer keys on client IP headers, which a client can forge.
-const localLoginKey = "local-login"
-
-// wrap limits h on the process-wide login bucket.
+// wrap limits h per client IP (httpx.ClientIP). Upstream v2.39.0 uses one
+// server-wide bucket instead, which lets anyone lock every local login; Go
+// keeps the per-client limit (divergences.json: login-rate-limit-per-ip).
 func (l *limiter) wrap(h httpx.Handler, message string) httpx.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
-		return l.limit(w, r, localLoginKey, message, h)
+		return l.limit(w, r, httpx.ClientIP(r), message, h)
 	}
 }
 

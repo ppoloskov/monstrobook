@@ -27,7 +27,7 @@ type Service struct {
 	emit      events.Emitter
 	cfg       config.Config
 	secret    []byte
-	limiter   *limiter     // failed local logins, process-wide
+	limiter   *limiter     // failed local logins, per client IP
 	passwords *limiter     // failed password changes, per user
 	client    *http.Client // for the identity provider
 	web       *flows[webFlow]
@@ -79,7 +79,7 @@ func New(d *db.DB, st *settings.Store, emit events.Emitter, cfg config.Config) (
 
 // Routes mounts the public authentication routes. They authenticate
 // themselves where they need to (the runtime must not wrap them in
-// Middleware). Failed local logins share one server-wide limit; refresh and
+// Middleware). Failed local logins are limited per client IP; refresh and
 // OpenID routes are not limited (upstream v2.39.0).
 func (s *Service) Routes(mux *http.ServeMux) {
 	mux.Handle("POST /login", s.limiter.wrap(s.login, s.cfg.Auth.RateMessage))

@@ -381,9 +381,9 @@ func TestRateLimit(t *testing.T) {
 	if code := attempt("10.0.0.1", bad); code != 429 {
 		t.Fatalf("fourth attempt = %d, want 429", code)
 	}
-	// One server-wide bucket: another client, even with the right password, is limited too.
-	if code := attempt("10.0.0.2", good); code != 429 {
-		t.Fatalf("another client = %d, want 429", code)
+	// The bucket is per client IP: another client is not locked out.
+	if code := attempt("10.0.0.2", good); code != 200 {
+		t.Fatalf("another client = %d, want 200", code)
 	}
 	// Refresh is no longer limited.
 	r := httptest.NewRequest("POST", "/auth/refresh", nil)

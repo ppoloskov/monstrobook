@@ -1,6 +1,11 @@
 {
   "notes": [
     {
+      "id": "login-rate-limit-per-ip",
+      "reason": "Upstream v2.39.0 keys failed local logins on one server-wide bucket, so 40 bad passwords from anywhere block every local login for the window. Go keeps the limit per client IP (httpx.ClientIP, which honours trusted proxies); only failed requests count.",
+      "client_impact": "Repeated bad passwords from one address lock out that address only, not all users."
+    },
+    {
       "id": "upload-empty-sanitized-title",
       "reason": "MiscController.js writes uploads into the library folder root when title sanitizes to empty (for example '..' or 'CON'). Go returns 400 for an empty sanitized title and skips empty author/series segments.",
       "client_impact": "Uploads with a title that sanitizes to nothing now get 400 instead of landing in the folder root."
