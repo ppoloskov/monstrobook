@@ -15,6 +15,12 @@ embedded binaries serve the lightweight static **v2.39.0** Vue web UI
 `:v3` pairs with the **v3.0.0** Next.js React UI — and works as a drop-in
 replacement with bidirectional SQLite rollback compatibility.
 
+Optional native Audible listening-progress sync is available at `/audible`
+(or `{ROUTER_BASE_PATH}/audible`). Each user can connect an Audible marketplace
+with Amazon's external-browser OAuth flow, then pull and push positions by
+ASIN. Credentials are encrypted in `{CONFIG_PATH}/audible.sqlite`, beside the
+Audiobookshelf database. See [docs/AUDIBLE.md](docs/AUDIBLE.md).
+
 > **Independent rewrite.** Not affiliated with or endorsed by the upstream
 > Audiobookshelf project. Back up `/config` and `/metadata` before switching.
 
@@ -196,6 +202,7 @@ make openapi     # run the oracle and emit docs/openapi.json
 - [ROADMAP.md](ROADMAP.md) — planned features and open decisions
 - [docs/UPGRADING.md](docs/UPGRADING.md) — moving to a new upstream Audiobookshelf release
 - [docs/CHANGES.md](docs/CHANGES.md) — deliberate behaviour differences
+- [docs/AUDIBLE.md](docs/AUDIBLE.md) — native Audible login and two-way progress sync
 - [docs/openapi.json](docs/openapi.json) — OpenAPI specification (generated via
   `make openapi`)
 

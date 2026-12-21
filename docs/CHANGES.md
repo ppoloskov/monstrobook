@@ -7,6 +7,13 @@ Socket.IO events that real clients use are the same. This file lists the
 deliberate differences within that, one line each, as recorded during the
 rewrite (`git log 7051b3e5..HEAD`).
 
+## Audible sync
+
+- Each user can connect an Audible marketplace and sync listening progress
+  both ways. Settings live at `/audible`; credentials are encrypted in
+  `{CONFIG_PATH}/audible.sqlite`. The Audiobookshelf schema and official web
+  UI are unchanged. See [AUDIBLE.md](AUDIBLE.md).
+
 ## HTTP edge
 
 - A request body with a wrong JSON type is a 400.

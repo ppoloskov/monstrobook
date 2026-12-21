@@ -69,7 +69,7 @@ The deliberate differences from the pre-rewrite Go build are listed in
 
 ## Packages
 
-`cmd/monstrobook` plus 34 packages under `internal/` and the test helper
+`cmd/monstrobook` plus 35 packages under `internal/` and the test helper
 `db/dbtest` (the module is `monstrobook`). The list is in import order: a package may import
 only packages below it. The compiler rejects cycles; there is no other
 layering tool. This order was derived from the real import graph
@@ -84,6 +84,7 @@ server     composition root: builds every domain over one database, middleware c
 browse     item list with filter/sort, shelves, search, series list/detail/PATCH
 library    library CRUD, order, stats, filterdata and people routes, OPML, zip, cleanup
 user       /api/me, users admin, API keys, per-user progress/bookmark/stats routes
+audible    per-user Audible login, encrypted sidecar credentials, two-way progress sync
 
 author     author routes: detail, rename, merge, delete, match, image
 list       collections and playlists
