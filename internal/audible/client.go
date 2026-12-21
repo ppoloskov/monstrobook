@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +31,7 @@ type Endpoints struct {
 type apiClient struct {
 	http      *http.Client
 	endpoints Endpoints
+	nowMu     sync.RWMutex
 	now       func() time.Time
 }
 
@@ -48,10 +50,19 @@ func (c *apiClient) audibleBase(m Marketplace) string {
 }
 
 func (c *apiClient) clock() time.Time {
-	if c.now != nil {
-		return c.now()
+	c.nowMu.RLock()
+	now := c.now
+	c.nowMu.RUnlock()
+	if now != nil {
+		return now()
 	}
 	return time.Now()
+}
+
+func (c *apiClient) setNow(now func() time.Time) {
+	c.nowMu.Lock()
+	c.now = now
+	c.nowMu.Unlock()
 }
 
 type registerResponse struct {

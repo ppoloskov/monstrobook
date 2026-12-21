@@ -1,8 +1,11 @@
 package audible
 
 import (
+	"context"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"monstrobook/internal/auth"
 	"monstrobook/internal/httpx"
@@ -134,9 +137,11 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, user *auth.Pr
 		UserID: user.ID, Marketplace: market.Code, Enabled: true,
 		IntervalMinutes: defaultInterval, Credentials: cred,
 	}
+	firstConnect := true
 	if existing, ok, loadErr := h.store.loadAccount(r.Context(), user.ID); loadErr != nil {
 		return httpx.Internal("Unable to save Audible credentials", loadErr)
 	} else if ok {
+		firstConnect = false
 		acc.Enabled = existing.Enabled
 		acc.IntervalMinutes = existing.IntervalMinutes
 		acc.LastSyncAt = existing.LastSyncAt
@@ -144,6 +149,9 @@ func (h *Handler) complete(w http.ResponseWriter, r *http.Request, user *auth.Pr
 	}
 	if err := h.store.saveAccount(r.Context(), acc); err != nil {
 		return httpx.Internal("Unable to save Audible credentials", err)
+	}
+	if firstConnect && acc.Enabled {
+		h.startInitialSync(user)
 	}
 	st, err := h.readStatus(r, user.ID)
 	if err != nil {
@@ -187,6 +195,18 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request, user *auth.Prin
 		return err
 	}
 	return httpx.JSON(w, r, st)
+}
+
+func (h *Handler) startInitialSync(user *auth.Principal) {
+	h.async.Add(1)
+	go func() {
+		defer h.async.Done()
+		ctx, cancel := context.WithTimeout(h.ctx, 2*time.Minute)
+		defer cancel()
+		if _, err := h.syncLocked(ctx, user); err != nil && ctx.Err() == nil {
+			slog.Info("audible initial sync skipped", "user", user.ID, "error", err)
+		}
+	}()
 }
 
 func (h *Handler) syncNow(w http.ResponseWriter, r *http.Request, user *auth.Principal) error {

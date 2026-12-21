@@ -165,6 +165,11 @@ func (rt *Runtime) build(getenv func(string) string, restore backup.Restore) (er
 		return err
 	}
 	rt.own(audibleSync.Close)
+	items.SetOnOpen(audibleSync.PullItem)
+	rt.playback.SetAudibleHooks(audibleSync.PullItem, audibleSync.PushItem)
+	users.SetAudibleHooks(audibleSync.PullItem, func(userID, itemID, episodeID string) {
+		audibleSync.PushItem(userID, itemID, episodeID, true)
+	})
 
 	// Settings changes reach the running server (log level, daily log retention,
 	// watcher toggle); backup follows them itself.

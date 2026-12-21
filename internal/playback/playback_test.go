@@ -1350,6 +1350,39 @@ func TestDeleteHistoryAndBatchDeleteSQLiteFirst(t *testing.T) {
 	}
 }
 
+func TestAudibleHooksOnPlaySyncAndClose(t *testing.T) {
+	e := newEnv(t)
+	var pulls, pushes, flushes int
+	e.SetAudibleHooks(
+		func(_ context.Context, user *auth.Principal, itemID, episodeID string) {
+			if user.ID == listenerID && itemID == sagaItem && episodeID == "" {
+				pulls++
+			}
+		},
+		func(userID, itemID, episodeID string, flush bool) {
+			if userID == listenerID && itemID == sagaItem && episodeID == "" {
+				if flush {
+					flushes++
+				} else {
+					pushes++
+				}
+			}
+		},
+	)
+	id := e.startDirect(t, sagaItem)
+	if pulls != 1 {
+		t.Fatalf("play pulls = %d", pulls)
+	}
+	e.expect(t, 200, listenerID, "POST", "/api/session/"+id+"/sync", `{"currentTime":12,"timeListened":5,"duration":60}`)
+	if pushes != 1 {
+		t.Fatalf("playback pushes = %d", pushes)
+	}
+	e.expect(t, 200, listenerID, "POST", "/api/session/"+id+"/close", `{"currentTime":18,"timeListened":4,"duration":60}`)
+	if flushes != 1 {
+		t.Fatalf("close flushes = %d", flushes)
+	}
+}
+
 func TestOpenSessionsIncludesShareSessions(t *testing.T) {
 	e := newEnv(t)
 	e.SetShareSessions(func() []any {

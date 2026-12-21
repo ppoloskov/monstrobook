@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   marketplace TEXT NOT NULL,
   credentials BLOB NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
-  interval_minutes INTEGER NOT NULL DEFAULT 60,
+  interval_minutes INTEGER NOT NULL DEFAULT 0,
   last_sync_at INTEGER,
   last_result TEXT,
   created_at INTEGER NOT NULL,
@@ -96,6 +96,10 @@ func openStore(path string, secret []byte) (*store, error) {
 	if _, err := db.Exec(storeSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init audible store: %w", err)
+	}
+	if err := migrateStore(db); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	if err := os.Chmod(path, 0o600); err != nil && !os.IsNotExist(err) {
 		_ = db.Close()
@@ -220,7 +224,7 @@ func (s *store) deleteAccount(ctx context.Context, userID string) error {
 }
 
 func (s *store) listEnabled(ctx context.Context) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT user_id FROM accounts WHERE enabled = 1`)
+	rows, err := s.db.QueryContext(ctx, `SELECT user_id FROM accounts WHERE enabled = 1 AND interval_minutes > 0`)
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +269,36 @@ func (s *store) putACR(ctx context.Context, userID, asin, acr string) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO acr_cache(user_id, asin, acr) VALUES(?,?,?)
 ON CONFLICT(user_id, asin) DO UPDATE SET acr=excluded.acr`, userID, asin, acr)
 	return err
+}
+
+// migrateStore keeps older sidecar files readable. CREATE TABLE IF NOT EXISTS
+// does not change an existing table, so new columns would be added here.
+func migrateStore(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(accounts)`)
+	if err != nil {
+		return fmt.Errorf("inspect audible accounts: %w", err)
+	}
+	defer rows.Close()
+	have := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !have["interval_minutes"] {
+		if _, err := db.Exec(`ALTER TABLE accounts ADD COLUMN interval_minutes INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migrate audible interval: %w", err)
+		}
+	}
+	return nil
 }
 
 func nullMillis(v int64) any {

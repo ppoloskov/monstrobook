@@ -68,18 +68,21 @@ const settingsPage = `<!doctype html>
     <div class="card" id="settingsCard" hidden>
       <div class="row">
         <input id="enabled" type="checkbox">
-        <label for="enabled" style="margin:0">Automatic sync enabled</label>
+        <label for="enabled" style="margin:0">Audible sync enabled</label>
       </div>
-      <label for="interval">Automatic sync frequency</label>
+      <p class="muted">When enabled, opening or playing a book pulls that title from Audible, and listening in Monstrobook pushes the same title back. Player ticks are throttled; pause, stop, and close flush promptly.</p>
+      <label for="interval">Scheduled full-library sweep</label>
       <select id="interval">
-        <option value="15">Every 15 minutes</option>
-        <option value="30">Every 30 minutes</option>
-        <option value="60">Every hour</option>
-        <option value="360">Every 6 hours</option>
+        <option value="0">Off (default)</option>
+        <option value="1440">Daily (24 hours)</option>
         <option value="720">Every 12 hours</option>
-        <option value="1440">Every 24 hours</option>
+        <option value="360">Every 6 hours</option>
+        <option value="60">Every hour</option>
+        <option value="30">Every 30 minutes</option>
+        <option value="15">Every 15 minutes</option>
         <option value="custom">Custom interval</option>
       </select>
+      <p class="muted">Leave the sweep off unless you start brand-new books in the Audible app and want them to appear in Continue Listening before you open them in Monstrobook. Sync Now still runs a full-library sync on demand.</p>
       <div id="customWrap" hidden>
         <label for="custom">Custom interval (minutes)</label>
         <input id="custom" type="number" min="5" max="10080" value="60">
@@ -128,7 +131,7 @@ function fill(status) {
   $("connectCard").hidden = !!status.connected;
   $("settingsCard").hidden = !status.connected;
   $("enabled").checked = !!status.enabled;
-  const presets = ["15","30","60","360","720","1440"];
+  const presets = ["0","15","30","60","360","720","1440"];
   if (presets.includes(String(status.intervalMinutes))) {
     $("interval").value = String(status.intervalMinutes);
     $("customWrap").hidden = true;
@@ -138,9 +141,10 @@ function fill(status) {
     $("customWrap").hidden = false;
   }
   const last = status.lastSyncAt ? new Date(status.lastSyncAt).toLocaleString() : "never";
+  const sweep = status.intervalMinutes ? ("every " + status.intervalMinutes + " min") : "off";
   const result = status.lastResult ? ("pulled " + status.lastResult.pulled + ", pushed " + status.lastResult.pushed + ", skipped " + status.lastResult.skipped + ", unmatched " + status.lastResult.unmatched + ", failed " + status.lastResult.failed + (status.lastResult.error ? " · " + status.lastResult.error : "")) : "no sync yet";
   $("summary").textContent = status.connected
-    ? ("Connected to Audible " + status.marketplace.toUpperCase() + " · automatic sync " + (status.enabled ? "on" : "off") + " · every " + status.intervalMinutes + " min · last sync " + last + " · " + result)
+    ? ("Connected to Audible " + status.marketplace.toUpperCase() + " · Audible sync " + (status.enabled ? "on" : "off") + " · library sweep " + sweep + " · last sync " + last + " · " + result)
     : "Not connected.";
 }
 

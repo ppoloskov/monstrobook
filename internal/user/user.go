@@ -35,6 +35,16 @@ type Handler struct {
 type Deps struct {
 	UserChanged func(ctx context.Context, userID string) error
 	UsersOnline func() []realtime.OnlineUser
+	// OnProgressRead refreshes one item before GET /api/me/progress/{id}.
+	OnProgressRead func(ctx context.Context, user *auth.Principal, itemID, episodeID string)
+	// OnProgressWrite pushes one item after a progress PATCH.
+	OnProgressWrite func(userID, itemID, episodeID string)
+}
+
+// SetAudibleHooks installs optional progress hooks used by the Audible sync.
+func (h *Handler) SetAudibleHooks(read func(context.Context, *auth.Principal, string, string), write func(string, string, string)) {
+	h.deps.OnProgressRead = read
+	h.deps.OnProgressWrite = write
 }
 
 // New returns a Handler. playback supplies the progress rules, the stored

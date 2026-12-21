@@ -113,6 +113,14 @@ type Deps struct {
 	// and the covers stored outside the library; both are cleaned when an item
 	// is deleted, and an empty ItemMetadataDir leaves item metadata alone.
 	CoverCacheDir, ItemMetadataDir string
+	// OnOpen runs after a successful item read authorisation, before the
+	// response is built. It may refresh per-user progress from an external source.
+	OnOpen func(ctx context.Context, user *auth.Principal, itemID, episodeID string)
+}
+
+// SetOnOpen installs the optional item-open hook.
+func (h *Handler) SetOnOpen(fn func(ctx context.Context, user *auth.Principal, itemID, episodeID string)) {
+	h.deps.OnOpen = fn
 }
 
 // Handler serves the item read, edit, match and delete routes.

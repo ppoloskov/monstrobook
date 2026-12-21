@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,6 +68,12 @@ func newMock(t *testing.T) (*mockAudible, *httptest.Server) {
 	srv := httptest.NewServer(http.HandlerFunc(m.serve))
 	t.Cleanup(srv.Close)
 	return m, srv
+}
+
+func (m *mockAudible) hits() (get, put int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.getHits, m.putHits
 }
 
 func (m *mockAudible) serve(w http.ResponseWriter, r *http.Request) {
@@ -216,6 +223,21 @@ func (r *rig) connect() {
 	if done.Code != 200 {
 		r.t.Fatalf("complete: %d %s", done.Code, done.Body.String())
 	}
+	r.wait()
+}
+
+func (r *rig) wait() {
+	r.t.Helper()
+	done := make(chan struct{})
+	go func() {
+		r.h.async.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		r.t.Fatal("timed out waiting for Audible background work")
+	}
 }
 
 func TestOAuthURLAndMarketplaces(t *testing.T) {
@@ -281,7 +303,7 @@ func TestConnectCompleteDisconnectAndStatusHidesSecrets(t *testing.T) {
 	}
 	var st Status
 	testassert.NoError(t, json.Unmarshal(status.Body.Bytes(), &st))
-	if !st.Connected || st.Marketplace != "us" || !st.Enabled {
+	if !st.Connected || st.Marketplace != "us" || !st.Enabled || st.IntervalMinutes != 0 {
 		t.Fatalf("status %+v", st)
 	}
 	page := httptest.NewRecorder()
@@ -323,6 +345,11 @@ func TestEnableDisableAndInterval(t *testing.T) {
 	}
 	if due(acc, time.Now()) {
 		t.Fatal("disabled account should not be due")
+	}
+	acc.Enabled = true
+	acc.IntervalMinutes = 0
+	if due(acc, time.Now()) {
+		t.Fatal("sweep off should not be due")
 	}
 	acc.Enabled = true
 	acc.IntervalMinutes = 15
@@ -484,6 +511,112 @@ func TestResolveConflictTable(t *testing.T) {
 		if got := resolveConflict(tc.localMs, tc.audibleMs, tc.local, tc.audible, tc.hasLocal, tc.hasAudible); got != tc.want {
 			t.Errorf("%s: got %v want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestPullItemOnOpenAndCooldown(t *testing.T) {
+	var now atomic.Int64
+	now.Store(time.Now().UnixNano())
+	r := newRig(t)
+	r.h.client.setNow(func() time.Time { return time.Unix(0, now.Load()) })
+	r.connect()
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 33000, LastUpdated: time.Unix(0, now.Load()).UnixMilli(), Status: "Exists", ACR: "ACR1"}
+	before, _ := r.mock.hits()
+	r.h.PullItem(context.Background(), r.user(), novelItem, "")
+	got, _ := r.mock.hits()
+	if got <= before {
+		t.Fatal("open/play pull did not query Audible")
+	}
+	var current float64
+	testassert.NoError(t, r.db.Get(context.Background(), &current, `SELECT currentTime FROM mediaProgresses WHERE userId = ? AND mediaItemId = ?`, rootID, novelBook))
+	if current != 33 {
+		t.Fatalf("pulled currentTime = %v", current)
+	}
+	mid, _ := r.mock.hits()
+	r.h.PullItem(context.Background(), r.user(), novelItem, "")
+	got, _ = r.mock.hits()
+	if got != mid {
+		t.Fatal("pull cooldown did not suppress a second open")
+	}
+	now.Store(time.Unix(0, now.Load()).Add(pullCooldown + time.Second).UnixNano())
+	r.h.PullItem(context.Background(), r.user(), novelItem, "")
+	got, _ = r.mock.hits()
+	if got <= mid {
+		t.Fatal("pull after cooldown did not query Audible")
+	}
+}
+
+func TestThrottledPushAndFlushOnClose(t *testing.T) {
+	var now atomic.Int64
+	now.Store(time.Now().UnixNano())
+	stamp := func() time.Time { return time.Unix(0, now.Load()) }
+	r := newRig(t)
+	r.h.client.setNow(stamp)
+	r.connect()
+	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 1000, LastUpdated: stamp().Add(-time.Minute).UnixMilli(), Status: "Exists", ACR: "ACR1"}
+	_, err := r.db.Exec(context.Background(), `INSERT INTO mediaProgresses(id,mediaItemId,mediaItemType,duration,currentTime,isFinished,extraData,userId,createdAt,updatedAt) VALUES('mp-push',?,'book',100,20,0,'{"libraryItemId":"`+novelItem+`","progress":0.2}',?,?,?)`,
+		novelBook, rootID, db.FromMillis(stamp().UnixMilli()), db.FromMillis(stamp().UnixMilli()))
+	testassert.NoError(t, err)
+
+	r.h.PushItem(rootID, novelItem, "", false)
+	r.wait()
+	if _, puts := r.mock.hits(); puts != 1 {
+		t.Fatalf("first playback push puts = %d", puts)
+	}
+	_, err = r.db.Exec(context.Background(), `UPDATE mediaProgresses SET currentTime = 40, updatedAt = ? WHERE id = 'mp-push'`, db.FromMillis(stamp().Add(20*time.Second).UnixMilli()))
+	testassert.NoError(t, err)
+	r.h.PushItem(rootID, novelItem, "", false)
+	r.wait()
+	if _, puts := r.mock.hits(); puts != 1 {
+		t.Fatalf("throttled playback push puts = %d", puts)
+	}
+	_, err = r.db.Exec(context.Background(), `UPDATE mediaProgresses SET currentTime = 55, updatedAt = ? WHERE id = 'mp-push'`, db.FromMillis(stamp().Add(40*time.Second).UnixMilli()))
+	testassert.NoError(t, err)
+	r.h.PushItem(rootID, novelItem, "", true)
+	r.wait()
+	if _, puts := r.mock.hits(); puts != 2 {
+		t.Fatalf("close flush puts = %d", puts)
+	}
+}
+
+func TestScheduledSweepDefaultsOff(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	acc, ok, err := r.h.store.loadAccount(context.Background(), rootID)
+	testassert.NoError(t, err)
+	if !ok || acc.IntervalMinutes != 0 {
+		t.Fatalf("new account sweep interval = %d", acc.IntervalMinutes)
+	}
+	if due(acc, time.Now().Add(24*time.Hour)) {
+		t.Fatal("default-off sweep became due")
+	}
+	enabled, err := r.h.store.listEnabled(context.Background())
+	testassert.NoError(t, err)
+	if len(enabled) != 0 {
+		t.Fatalf("scheduler listed %d accounts with sweep off", len(enabled))
+	}
+}
+
+func TestMigrateExistingSidecar(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audible.sqlite")
+	raw, err := sql.Open("sqlite", path)
+	testassert.NoError(t, err)
+	_, err = raw.Exec(`CREATE TABLE accounts (
+	  user_id TEXT PRIMARY KEY, marketplace TEXT NOT NULL, credentials BLOB NOT NULL,
+	  enabled INTEGER NOT NULL DEFAULT 1, interval_minutes INTEGER NOT NULL DEFAULT 60,
+	  last_sync_at INTEGER, last_result TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`)
+	testassert.NoError(t, err)
+	testassert.NoError(t, raw.Close())
+	st, err := openStore(path, []byte(secret))
+	testassert.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	acc := Account{UserID: "u1", Marketplace: "us", Enabled: true, IntervalMinutes: 60, Credentials: credentials{AccessToken: "a", RefreshToken: "r", ADPToken: "d", DevicePrivateKey: "k"}}
+	testassert.NoError(t, st.saveAccount(context.Background(), acc))
+	got, ok, err := st.loadAccount(context.Background(), "u1")
+	testassert.NoError(t, err)
+	if !ok || got.IntervalMinutes != 60 {
+		t.Fatalf("migrated account %+v", got)
 	}
 }
 

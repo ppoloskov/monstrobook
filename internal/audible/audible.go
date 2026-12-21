@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	defaultInterval = 60
+	defaultInterval = 0
 	minInterval     = 5
 	maxInterval     = 7 * 24 * 60
 	scheduleEvery   = 30 * time.Second
@@ -39,9 +39,12 @@ type Handler struct {
 
 	mu      sync.Mutex
 	syncing map[string]bool
+	items   map[itemKey]itemState
+	userMu  map[string]*sync.Mutex
 	ctx     context.Context
 	stop    context.CancelFunc
 	wg      sync.WaitGroup
+	async   sync.WaitGroup
 }
 
 // Options configures Handler construction.
@@ -75,7 +78,8 @@ func New(d *db.DB, authn *auth.Service, progress *playback.Progress, emit events
 	h := &Handler{
 		db: d, auth: authn, progress: progress, emit: emit, store: st,
 		client:   &apiClient{http: client, endpoints: opt.Endpoints, now: opt.Now},
-		basePath: opt.BasePath, syncing: map[string]bool{}, ctx: ctx, stop: stop,
+		basePath: opt.BasePath, syncing: map[string]bool{}, items: map[itemKey]itemState{},
+		userMu: map[string]*sync.Mutex{}, ctx: ctx, stop: stop,
 	}
 	h.wg.Add(1)
 	go h.schedule()
@@ -89,6 +93,7 @@ func (h *Handler) Close() {
 	}
 	h.stop()
 	h.wg.Wait()
+	h.async.Wait()
 	if err := h.store.Close(); err != nil {
 		slog.Error("close audible store", "error", err)
 	}
@@ -117,10 +122,7 @@ func (h *Handler) runDue() {
 		}
 		return
 	}
-	now := time.Now()
-	if h.client.now != nil {
-		now = h.client.now()
-	}
+	now := h.clock()
 	for _, acc := range accounts {
 		if !due(acc, now) {
 			continue
@@ -160,6 +162,9 @@ func (h *Handler) syncLocked(ctx context.Context, user *auth.Principal) (SyncRes
 		delete(h.syncing, user.ID)
 		h.mu.Unlock()
 	}()
+	lock := h.userLock(user.ID)
+	lock.Lock()
+	defer lock.Unlock()
 	return h.syncUser(ctx, user)
 }
 
@@ -177,10 +182,10 @@ func (h *Handler) notify(ctx context.Context, user *auth.Principal) {
 
 func clampInterval(minutes int) (int, error) {
 	if minutes == 0 {
-		return defaultInterval, nil
+		return 0, nil
 	}
 	if minutes < minInterval || minutes > maxInterval {
-		return 0, fmt.Errorf("intervalMinutes must be between %d and %d", minInterval, maxInterval)
+		return 0, fmt.Errorf("intervalMinutes must be 0 (off) or between %d and %d", minInterval, maxInterval)
 	}
 	return minutes, nil
 }
