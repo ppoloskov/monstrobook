@@ -260,6 +260,9 @@ func (h *Handler) syncLocal(r *http.Request, user *auth.Principal, upload localS
 	if err != nil {
 		return fail("Failed to sync progress", err)
 	}
+	if synced {
+		h.pushAudible(user.ID, s.LibraryItemID, upload.EpisodeID, true)
+	}
 	return localResult{ID: &id, Success: true, ProgressSynced: &synced}
 }
 

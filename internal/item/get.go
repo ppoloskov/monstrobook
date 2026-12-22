@@ -28,6 +28,9 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request, user *auth.Princip
 	if a := it.Access(); !user.CanAccessItem(a.LibraryID, a.Explicit, a.Tags) {
 		return httpx.Forbidden()
 	}
+	if h.deps.OnOpen != nil {
+		h.deps.OnOpen(ctx, user, it.ID, r.URL.Query().Get("episode"))
+	}
 	if r.URL.Query().Get("expanded") != "1" {
 		return httpx.JSON(w, r, it.Full())
 	}

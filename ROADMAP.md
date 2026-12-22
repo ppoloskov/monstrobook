@@ -5,6 +5,14 @@ unexpected Twin-Server Differential Oracle findings (`make verify` passing
 across HTTP, all 26 SQLite tables, 3-audience Socket.IO, filesystem/`metadata.json`,
 outbound stubs, and bidirectional TS↔Go rollback).
 
+## Implemented extras
+
+- [x] **Native Audible progress sync** (`internal/audible/`): per-user Amazon
+      OAuth2 PKCE login, multiple linked Audible accounts, encrypted sidecar
+      credentials, real-time per-book sync on open/play/close, optional
+      scheduled library sweep (off by default), and a standalone `/audible`
+      settings page. See [docs/AUDIBLE.md](docs/AUDIBLE.md).
+
 ## Planned Features
 
 - [ ] **Resident memory**. Item loading, JSON output and concurrent filter
