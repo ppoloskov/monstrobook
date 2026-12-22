@@ -115,7 +115,7 @@ func (h *Handler) schedule() {
 }
 
 func (h *Handler) runDue() {
-	accounts, err := h.store.listEnabled(h.ctx)
+	users, err := h.store.listDueUsers(h.ctx)
 	if err != nil {
 		if h.ctx.Err() == nil {
 			slog.Error("list audible accounts", "error", err)
@@ -123,17 +123,17 @@ func (h *Handler) runDue() {
 		return
 	}
 	now := h.clock()
-	for _, acc := range accounts {
-		if !due(acc, now) {
+	for _, st := range users {
+		if !due(st, now) {
 			continue
 		}
-		user, err := h.principal(h.ctx, acc.UserID)
+		user, err := h.principal(h.ctx, st.UserID)
 		if err != nil {
-			slog.Error("audible scheduled sync user", "user", acc.UserID, "error", err)
+			slog.Error("audible scheduled sync user", "user", st.UserID, "error", err)
 			continue
 		}
-		if _, err := h.syncLocked(h.ctx, user); err != nil {
-			slog.Error("audible scheduled sync", "user", acc.UserID, "error", err)
+		if _, err := h.syncLocked(h.ctx, user, ""); err != nil {
+			slog.Error("audible scheduled sync", "user", st.UserID, "error", err)
 		}
 	}
 }
@@ -149,7 +149,7 @@ func (h *Handler) principal(ctx context.Context, userID string) (*auth.Principal
 	return auth.NewPrincipal(row), nil
 }
 
-func (h *Handler) syncLocked(ctx context.Context, user *auth.Principal) (SyncResult, error) {
+func (h *Handler) syncLocked(ctx context.Context, user *auth.Principal, accountID string) (SyncResult, error) {
 	h.mu.Lock()
 	if h.syncing[user.ID] {
 		h.mu.Unlock()
@@ -165,7 +165,7 @@ func (h *Handler) syncLocked(ctx context.Context, user *auth.Principal) (SyncRes
 	lock := h.userLock(user.ID)
 	lock.Lock()
 	defer lock.Unlock()
-	return h.syncUser(ctx, user)
+	return h.syncUser(ctx, user, accountID)
 }
 
 func (h *Handler) notify(ctx context.Context, user *auth.Principal) {
@@ -180,8 +180,8 @@ func (h *Handler) notify(ctx context.Context, user *auth.Principal) {
 	h.emit.ToUser(user.ID, "user_updated", view)
 }
 
-func pullTimeoutOf(acc Account) time.Duration {
-	sec := acc.PullTimeoutSeconds
+func pullTimeoutOf(st userSettings) time.Duration {
+	sec := st.PullTimeoutSeconds
 	if sec <= 0 {
 		sec = defaultPullTimeout
 	}

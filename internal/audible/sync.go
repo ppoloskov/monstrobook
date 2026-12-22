@@ -115,18 +115,26 @@ WHERE li.mediaType = 'book' AND IFNULL(li.isMissing, 0) = 0`)
 	return out, nil
 }
 
-func (h *Handler) syncUser(ctx context.Context, user *auth.Principal) (SyncResult, error) {
-	result := SyncResult{At: time.Now().UnixMilli()}
-	acc, ok, err := h.store.loadAccount(ctx, user.ID)
+func (h *Handler) syncUser(ctx context.Context, user *auth.Principal, accountID string) (SyncResult, error) {
+	result := SyncResult{At: h.clock().UnixMilli()}
+	accounts, err := h.store.listAccounts(ctx, user.ID)
 	if err != nil {
 		return result, err
 	}
-	if !ok {
+	if len(accounts) == 0 {
 		return result, fmt.Errorf("Audible is not connected")
 	}
-	market, err := lookupMarketplace(acc.Marketplace)
-	if err != nil {
-		return result, err
+	if accountID != "" {
+		filtered := accounts[:0]
+		for _, acc := range accounts {
+			if acc.ID == accountID {
+				filtered = append(filtered, acc)
+			}
+		}
+		if len(filtered) == 0 {
+			return result, fmt.Errorf("Audible account not found")
+		}
+		accounts = filtered
 	}
 	books, err := h.accessibleBooks(ctx, user)
 	if err != nil {
@@ -147,25 +155,44 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal) (SyncResul
 			asins = append(asins, asin)
 		}
 	}
-	positions, cred, err := h.client.lastPositions(ctx, market, acc.Credentials, asins)
-	if err != nil {
-		result.Error = "Audible last-positions request failed"
-		_ = h.persistSync(ctx, acc, cred, result)
-		return result, err
+	owners := map[string][]ownedPos{}
+	for i := range accounts {
+		acc := accounts[i]
+		if !acc.Enabled {
+			continue
+		}
+		market, err := lookupMarketplace(acc.Marketplace)
+		if err != nil {
+			result.Failed++
+			continue
+		}
+		positions, cred, err := h.client.lastPositions(ctx, market, acc.Credentials, asins)
+		acc.Credentials = cred
+		if err != nil {
+			result.Failed++
+			result.Error = "Audible last-positions request failed"
+			_ = h.store.saveAccount(ctx, acc)
+			continue
+		}
+		for _, asin := range asins {
+			pos, ok := positions[asin]
+			if !ok || (!strings.EqualFold(pos.Status, "Exists") && pos.Status != "") {
+				continue
+			}
+			if pos.ACR != "" {
+				_ = h.store.putACR(ctx, acc.ID, asin, pos.ACR)
+			}
+			owners[asin] = append(owners[asin], ownedPos{acc: acc, pos: pos})
+		}
+		acc.LastSyncAt = result.At
+		_ = h.store.saveAccount(ctx, acc)
+		accounts[i] = acc
 	}
-	acc.Credentials = cred
-	progress := h.progress
 	changed := false
 	for _, asin := range asins {
-		audiblePos, hasAudible := positions[asin]
-		if hasAudible && !strings.EqualFold(audiblePos.Status, "Exists") && audiblePos.Status != "" {
-			hasAudible = false
-		}
-		if hasAudible && audiblePos.ACR != "" {
-			_ = h.store.putACR(ctx, user.ID, asin, audiblePos.ACR)
-		}
+		best, hasAudible := newestOwned(owners[asin])
 		for _, book := range byASIN[asin] {
-			local, err := progress.ReadOne(ctx, user.ID, book.ItemID, "")
+			local, err := h.progress.ReadOne(ctx, user.ID, book.ItemID, "")
 			if err != nil {
 				result.Failed++
 				continue
@@ -180,14 +207,14 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal) (SyncResul
 			}
 			var audibleMs, audiblePosMs int64
 			if hasAudible {
-				audibleMs = audiblePos.LastUpdated
-				audiblePosMs = audiblePos.PositionMs
+				audibleMs = best.pos.LastUpdated
+				audiblePosMs = best.pos.PositionMs
 			}
 			switch resolveConflict(localMs, audibleMs, localPosMs, audiblePosMs, hasLocal, hasAudible) {
 			case decideSkip:
 				result.Skipped++
 			case decidePull:
-				if err := h.pull(ctx, user, book, audiblePos); err != nil {
+				if err := h.pull(ctx, user, book, best.pos); err != nil {
 					slog.Error("audible pull failed", "user", user.ID, "item", book.ItemID, "error", err)
 					result.Failed++
 					continue
@@ -195,46 +222,73 @@ func (h *Handler) syncUser(ctx context.Context, user *auth.Principal) (SyncResul
 				result.Pulled++
 				changed = true
 			case decidePush:
-				acr := audiblePos.ACR
-				if acr == "" {
-					acr, _ = h.store.cachedACR(ctx, user.ID, asin)
-				}
-				if acr == "" {
-					var licErr error
-					acr, cred, licErr = h.client.licenseACR(ctx, market, cred, asin)
-					acc.Credentials = cred
-					if licErr != nil {
-						slog.Info("audible acr lookup skipped", "asin", asin, "error", licErr)
-					} else if acr != "" {
-						_ = h.store.putACR(ctx, user.ID, asin, acr)
-					}
-				}
-				if acr == "" {
-					result.Skipped++
-					continue
-				}
 				if local == nil {
 					result.Skipped++
 					continue
 				}
-				cred, err = h.client.putPosition(ctx, market, cred, asin, acr, localPosMs)
-				acc.Credentials = cred
-				if err != nil {
-					slog.Error("audible push failed", "user", user.ID, "asin", asin, "error", err)
-					result.Failed++
-					continue
+				pushed := false
+				for _, own := range owners[asin] {
+					acr := own.pos.ACR
+					if acr == "" {
+						acr, _ = h.store.cachedACR(ctx, own.acc.ID, asin)
+					}
+					if acr == "" {
+						continue
+					}
+					market, err := lookupMarketplace(own.acc.Marketplace)
+					if err != nil {
+						result.Failed++
+						continue
+					}
+					cred, err := h.client.putPosition(ctx, market, own.acc.Credentials, asin, acr, localPosMs)
+					own.acc.Credentials = cred
+					_ = h.store.saveAccount(ctx, own.acc)
+					if err != nil {
+						slog.Error("audible push failed", "user", user.ID, "asin", asin, "error", err)
+						result.Failed++
+						continue
+					}
+					pushed = true
 				}
-				result.Pushed++
+				if pushed {
+					result.Pushed++
+				} else {
+					result.Skipped++
+				}
 			}
 		}
 	}
-	if err := h.persistSync(ctx, acc, cred, result); err != nil {
+	settings, err := h.store.loadSettings(ctx, user.ID)
+	if err != nil {
+		return result, err
+	}
+	settings.LastSyncAt = result.At
+	settings.LastResult = result
+	if err := h.store.saveSettings(ctx, settings); err != nil {
 		return result, err
 	}
 	if changed {
 		h.notify(ctx, user)
 	}
 	return result, nil
+}
+
+type ownedPos struct {
+	acc Account
+	pos Position
+}
+
+func newestOwned(items []ownedPos) (ownedPos, bool) {
+	if len(items) == 0 {
+		return ownedPos{}, false
+	}
+	best := items[0]
+	for _, item := range items[1:] {
+		if item.pos.LastUpdated > best.pos.LastUpdated {
+			best = item
+		}
+	}
+	return best, true
 }
 
 func (h *Handler) pull(ctx context.Context, user *auth.Principal, book libraryBook, pos Position) error {
@@ -262,21 +316,12 @@ func (h *Handler) pull(ctx context.Context, user *auth.Principal, book libraryBo
 	return err
 }
 
-func (h *Handler) persistSync(ctx context.Context, acc Account, cred credentials, result SyncResult) error {
-	if cred.AccessToken != "" {
-		acc.Credentials = cred
-	}
-	acc.LastSyncAt = result.At
-	acc.LastResult = result
-	return h.store.saveAccount(ctx, acc)
-}
-
-func due(acc Account, now time.Time) bool {
-	if !acc.Enabled || acc.IntervalMinutes <= 0 {
+func due(st userSettings, now time.Time) bool {
+	if !st.Enabled || st.IntervalMinutes <= 0 {
 		return false
 	}
-	if acc.LastSyncAt == 0 {
+	if st.LastSyncAt == 0 {
 		return true
 	}
-	return now.UnixMilli()-acc.LastSyncAt >= int64(acc.IntervalMinutes)*60*1000
+	return now.UnixMilli()-st.LastSyncAt >= int64(st.IntervalMinutes)*60*1000
 }

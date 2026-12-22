@@ -56,11 +56,16 @@ const settingsPage = `<!doctype html>
     <div class="card">
       <div id="summary" class="muted">Loading…</div>
     </div>
+    <div class="card" id="accountsCard" hidden>
+      <div id="accounts"></div>
+    </div>
     <div class="card" id="connectCard">
       <label for="marketplace">Marketplace</label>
       <select id="marketplace"></select>
+      <label for="label">Label (optional)</label>
+      <input id="label" type="text" maxlength="64" placeholder="US Personal">
       <button id="start">Start Audible login</button>
-      <p class="muted">Opens Amazon in a new tab. After you sign in, the browser lands on a “page not found” URL. Copy that full URL and paste it below.</p>
+      <p class="muted">Opens Amazon in a new tab. After you sign in, the browser lands on a “page not found” URL. Copy that full URL and paste it below. You can link more than one Audible account.</p>
       <label for="redirect">Redirect URL</label>
       <textarea id="redirect" placeholder="https://www.amazon.com/ap/maplanding?...openid.oa2.authorization_code=..."></textarea>
       <button id="finish">Finish connecting</button>
@@ -92,7 +97,7 @@ const settingsPage = `<!doctype html>
       </div>
       <button id="save">Save settings</button>
       <button id="sync" class="secondary">Sync now</button>
-      <button id="disconnect" class="secondary">Disconnect Audible</button>
+      <button id="disconnect" class="secondary">Disconnect all Audible accounts</button>
     </div>
     <p id="msg" class="muted"></p>
   </div>
@@ -130,9 +135,22 @@ function intervalValue() {
 
 function fill(status) {
   $("marketplace").innerHTML = (status.marketplaces || []).map(m => '<option value="' + m.code + '">' + m.code.toUpperCase() + " · amazon." + m.domain + "</option>").join("");
-  if (status.marketplace) $("marketplace").value = status.marketplace;
-  $("connectCard").hidden = !!status.connected;
+  $("connectCard").hidden = false;
+  $("accountsCard").hidden = !status.connected;
   $("settingsCard").hidden = !status.connected;
+  $("accounts").innerHTML = (status.accounts || []).map(acc => {
+    const last = acc.lastSyncAt ? new Date(acc.lastSyncAt).toLocaleString() : "never";
+    return '<div class="card"><strong>' + escapeHtml(acc.label) + '</strong> · ' + escapeHtml(acc.marketplace.toUpperCase()) +
+      ' · ' + (acc.enabled ? "enabled" : "disabled") + ' · last sync ' + last +
+      '<label>Label</label><input data-label="' + acc.id + '" value="' + escapeHtml(acc.label) + '">' +
+      '<div class="row"><input data-enabled="' + acc.id + '" type="checkbox"' + (acc.enabled ? " checked" : "") + '><label style="margin:0">Account enabled</label></div>' +
+      '<button data-save="' + acc.id + '">Save account</button>' +
+      '<button class="secondary" data-sync="' + acc.id + '">Sync this account</button>' +
+      '<button class="secondary" data-remove="' + acc.id + '">Disconnect</button></div>';
+  }).join("");
+  $("accounts").querySelectorAll("[data-save]").forEach(btn => btn.onclick = () => saveAccount(btn.getAttribute("data-save")));
+  $("accounts").querySelectorAll("[data-sync]").forEach(btn => btn.onclick = () => syncAccount(btn.getAttribute("data-sync")));
+  $("accounts").querySelectorAll("[data-remove]").forEach(btn => btn.onclick = () => removeAccount(btn.getAttribute("data-remove")));
   $("enabled").checked = !!status.enabled;
   $("pullTimeout").value = status.pullTimeoutSeconds || 3;
   const presets = ["0","15","30","60","360","720","1440"];
@@ -148,8 +166,36 @@ function fill(status) {
   const sweep = status.intervalMinutes ? ("every " + status.intervalMinutes + " min") : "off";
   const result = status.lastResult ? ("pulled " + status.lastResult.pulled + ", pushed " + status.lastResult.pushed + ", skipped " + status.lastResult.skipped + ", unmatched " + status.lastResult.unmatched + ", failed " + status.lastResult.failed + (status.lastResult.error ? " · " + status.lastResult.error : "")) : "no sync yet";
   $("summary").textContent = status.connected
-    ? ("Connected to Audible " + status.marketplace.toUpperCase() + " · Audible sync " + (status.enabled ? "on" : "off") + " · library sweep " + sweep + " · last sync " + last + " · " + result)
+    ? ((status.accounts || []).length + " linked account(s) · Audible sync " + (status.enabled ? "on" : "off") + " · library sweep " + sweep + " · last sync " + last + " · " + result)
     : "Not connected.";
+}
+
+function escapeHtml(value) {
+  return String(value || "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+
+async function saveAccount(id) {
+  try {
+    const label = document.querySelector('[data-label="' + id + '"]').value;
+    const enabled = document.querySelector('[data-enabled="' + id + '"]').checked;
+    fill(await api("/api/me/audible/accounts/" + id, { method: "PATCH", body: JSON.stringify({ label, enabled }) }));
+    msg("Account saved.", "ok");
+  } catch (err) { msg(err.message, "error"); }
+}
+
+async function syncAccount(id) {
+  try {
+    const result = await api("/api/me/audible/sync", { method: "POST", body: JSON.stringify({ accountId: id }) });
+    fill(await api("/api/me/audible"));
+    msg("Account sync finished: pulled " + result.pulled + ", pushed " + result.pushed + ".", "ok");
+  } catch (err) { msg(err.message, "error"); }
+}
+
+async function removeAccount(id) {
+  try {
+    fill(await api("/api/me/audible/accounts/" + id, { method: "DELETE" }));
+    msg("Account disconnected.", "ok");
+  } catch (err) { msg(err.message, "error"); }
 }
 
 async function load() {
@@ -161,14 +207,14 @@ async function load() {
 $("interval").onchange = () => { $("customWrap").hidden = $("interval").value !== "custom"; };
 $("start").onclick = async () => {
   try {
-    const started = await api("/api/me/audible/connect", { method: "POST", body: JSON.stringify({ marketplace: $("marketplace").value }) });
+    const started = await api("/api/me/audible/connect", { method: "POST", body: JSON.stringify({ marketplace: $("marketplace").value, label: $("label").value }) });
     window.open(started.loginUrl, "_blank", "noopener");
     msg("Amazon login opened. Paste the final redirect URL after signing in.", "ok");
   } catch (err) { msg(err.message, "error"); }
 };
 $("finish").onclick = async () => {
   try {
-    fill(await api("/api/me/audible/complete", { method: "POST", body: JSON.stringify({ redirectUrl: $("redirect").value }) }));
+    fill(await api("/api/me/audible/complete", { method: "POST", body: JSON.stringify({ redirectUrl: $("redirect").value, label: $("label").value }) }));
     msg("Audible connected.", "ok");
   } catch (err) { msg(err.message, "error"); }
 };
@@ -188,7 +234,7 @@ $("sync").onclick = async () => {
 $("disconnect").onclick = async () => {
   try {
     fill(await api("/api/me/audible", { method: "DELETE" }));
-    msg("Audible disconnected.", "ok");
+    msg("All Audible accounts disconnected.", "ok");
   } catch (err) { msg(err.message, "error"); }
 };
 load().catch(err => msg(err.message, "error"));

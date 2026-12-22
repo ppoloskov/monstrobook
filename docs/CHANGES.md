@@ -9,10 +9,11 @@ rewrite (`git log 7051b3e5..HEAD`).
 
 ## Audible sync
 
-- Each user can opt in to Audible listening-progress sync. Open/play pulls
-  one book (default 3s timeout, configurable per user); playback and close
-  push that book. The scheduled full-library sweep defaults to off. Settings
-  live at `/audible`; credentials are encrypted in
+- Each user can opt in to Audible listening-progress sync and link more than
+  one Audible account. Open/play pulls one book (default 3s timeout,
+  configurable per user); playback and close push that book to every linked
+  account that owns its ASIN. The scheduled full-library sweep defaults to
+  off. Settings live at `/audible`; credentials are encrypted in
   `{CONFIG_PATH}/audible.sqlite`. The Audiobookshelf schema and official web
   UI are unchanged. See [AUDIBLE.md](AUDIBLE.md).
 

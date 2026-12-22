@@ -61,14 +61,18 @@ func (h *Handler) PullItem(ctx context.Context, user *auth.Principal, itemID, ep
 	if h == nil || user == nil || itemID == "" || episodeID != "" {
 		return
 	}
-	acc, ok, err := h.store.loadAccount(ctx, user.ID)
-	if err != nil || !ok || !acc.Enabled {
+	settings, err := h.store.loadSettings(ctx, user.ID)
+	if err != nil || !settings.Enabled {
+		return
+	}
+	accounts, err := h.store.listAccounts(ctx, user.ID)
+	if err != nil || len(accounts) == 0 {
 		return
 	}
 	if !h.claimPull(user.ID, itemID) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, pullTimeoutOf(acc))
+	ctx, cancel := context.WithTimeout(ctx, pullTimeoutOf(settings))
 	defer cancel()
 	if err := h.syncItem(ctx, user, itemID, true); err != nil {
 		slog.Info("audible item pull skipped", "user", user.ID, "item", itemID, "error", err)
@@ -118,29 +122,19 @@ func (h *Handler) syncItem(ctx context.Context, user *auth.Principal, itemID str
 	lock.Lock()
 	defer lock.Unlock()
 
-	acc, book, asin, err := h.readyBook(ctx, user, itemID)
+	settings, err := h.store.loadSettings(ctx, user.ID)
+	if err != nil || !settings.Enabled {
+		return err
+	}
+	book, asin, err := h.readyBook(ctx, user, itemID)
 	if err != nil || asin == "" {
 		return err
 	}
-	market, err := lookupMarketplace(acc.Marketplace)
+	owners, err := h.pullOwners(ctx, user.ID, asin)
 	if err != nil {
 		return err
 	}
-	positions, cred, err := h.client.lastPositions(ctx, market, acc.Credentials, []string{asin})
-	if err != nil {
-		return err
-	}
-	acc.Credentials = cred
-	if err := h.store.saveAccount(ctx, acc); err != nil {
-		return err
-	}
-	audiblePos, hasAudible := positions[asin]
-	if hasAudible && !strings.EqualFold(audiblePos.Status, "Exists") && audiblePos.Status != "" {
-		hasAudible = false
-	}
-	if hasAudible && audiblePos.ACR != "" {
-		_ = h.store.putACR(ctx, user.ID, asin, audiblePos.ACR)
-	}
+	best, hasAudible := newestOwned(owners)
 	local, err := h.progress.ReadOne(ctx, user.ID, book.ItemID, "")
 	if err != nil {
 		return err
@@ -155,12 +149,12 @@ func (h *Handler) syncItem(ctx context.Context, user *auth.Principal, itemID str
 	}
 	var audibleMs, audiblePosMs int64
 	if hasAudible {
-		audibleMs = audiblePos.LastUpdated
-		audiblePosMs = audiblePos.PositionMs
+		audibleMs = best.pos.LastUpdated
+		audiblePosMs = best.pos.PositionMs
 	}
 	switch resolveConflict(localMs, audibleMs, localPosMs, audiblePosMs, hasLocal, hasAudible) {
 	case decidePull:
-		if err := h.pull(ctx, user, book, audiblePos); err != nil {
+		if err := h.pull(ctx, user, book, best.pos); err != nil {
 			return err
 		}
 		h.remember(user.ID, itemID, audiblePosMs, false)
@@ -169,7 +163,7 @@ func (h *Handler) syncItem(ctx context.Context, user *auth.Principal, itemID str
 		if !twoWay {
 			return nil
 		}
-		return h.pushLocked(ctx, user, acc, market, book, asin, audiblePos, localPosMs)
+		return h.pushOwners(ctx, user, book, asin, localPosMs)
 	default:
 		if hasAudible {
 			h.remember(user.ID, itemID, audiblePosMs, false)
@@ -178,6 +172,51 @@ func (h *Handler) syncItem(ctx context.Context, user *auth.Principal, itemID str
 		}
 	}
 	return nil
+}
+
+func (h *Handler) pullOwners(ctx context.Context, userID, asin string) ([]ownedPos, error) {
+	accounts, err := h.store.listAccounts(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	ownerIDs, err := h.store.ownersOf(ctx, userID, asin)
+	if err != nil {
+		return nil, err
+	}
+	known := map[string]bool{}
+	for _, id := range ownerIDs {
+		known[id] = true
+	}
+	queryAll := len(ownerIDs) == 0
+	var out []ownedPos
+	for _, acc := range accounts {
+		if !acc.Enabled {
+			continue
+		}
+		if !queryAll && !known[acc.ID] {
+			continue
+		}
+		market, err := lookupMarketplace(acc.Marketplace)
+		if err != nil {
+			continue
+		}
+		positions, cred, err := h.client.lastPositions(ctx, market, acc.Credentials, []string{asin})
+		acc.Credentials = cred
+		_ = h.store.saveAccount(ctx, acc)
+		if err != nil {
+			slog.Info("audible item pull account skipped", "account", acc.ID, "error", err)
+			continue
+		}
+		pos, ok := positions[asin]
+		if !ok || (!strings.EqualFold(pos.Status, "Exists") && pos.Status != "") {
+			continue
+		}
+		if pos.ACR != "" {
+			_ = h.store.putACR(ctx, acc.ID, asin, pos.ACR)
+		}
+		out = append(out, ownedPos{acc: acc, pos: pos})
+	}
+	return out, nil
 }
 
 func (h *Handler) pushItem(ctx context.Context, user *auth.Principal, itemID string, flush bool) error {
@@ -192,59 +231,63 @@ func (h *Handler) pushItem(ctx context.Context, user *auth.Principal, itemID str
 	lock := h.userLock(user.ID)
 	lock.Lock()
 	defer lock.Unlock()
-	acc, book, asin, err := h.readyBook(ctx, user, itemID)
+	settings, err := h.store.loadSettings(ctx, user.ID)
+	if err != nil || !settings.Enabled {
+		return err
+	}
+	book, asin, err := h.readyBook(ctx, user, itemID)
 	if err != nil || asin == "" {
 		return err
 	}
-	market, err := lookupMarketplace(acc.Marketplace)
-	if err != nil {
-		return err
-	}
-	acr, _ := h.store.cachedACR(ctx, user.ID, asin)
-	var audiblePos Position
-	if acr == "" {
-		positions, cred, posErr := h.client.lastPositions(ctx, market, acc.Credentials, []string{asin})
-		acc.Credentials = cred
-		if posErr != nil {
-			_ = h.store.saveAccount(ctx, acc)
-			return posErr
-		}
-		audiblePos = positions[asin]
-		acr = audiblePos.ACR
-	}
-	return h.pushLocked(ctx, user, acc, market, book, asin, audiblePos, posMs)
+	return h.pushOwners(ctx, user, book, asin, posMs)
 }
 
-func (h *Handler) pushLocked(ctx context.Context, user *auth.Principal, acc Account, market Marketplace, book libraryBook, asin string, audiblePos Position, posMs int64) error {
-	acr := audiblePos.ACR
-	if acr == "" {
-		acr, _ = h.store.cachedACR(ctx, user.ID, asin)
-	}
-	cred := acc.Credentials
-	if acr == "" {
-		var err error
-		acr, cred, err = h.client.licenseACR(ctx, market, cred, asin)
-		acc.Credentials = cred
-		if err != nil {
-			slog.Info("audible acr lookup skipped", "asin", asin, "error", err)
-		} else if acr != "" {
-			_ = h.store.putACR(ctx, user.ID, asin, acr)
-		}
-	}
-	if acr == "" {
-		_ = h.store.saveAccount(ctx, acc)
-		return nil
-	}
-	var err error
-	cred, err = h.client.putPosition(ctx, market, cred, asin, acr, posMs)
-	acc.Credentials = cred
-	if saveErr := h.store.saveAccount(ctx, acc); saveErr != nil && err == nil {
-		err = saveErr
-	}
+func (h *Handler) pushOwners(ctx context.Context, user *auth.Principal, book libraryBook, asin string, posMs int64) error {
+	accounts, err := h.store.listAccounts(ctx, user.ID)
 	if err != nil {
 		return err
 	}
-	h.remember(user.ID, book.ItemID, posMs, true)
+	pushed := false
+	for _, acc := range accounts {
+		if !acc.Enabled {
+			continue
+		}
+		acr, _ := h.store.cachedACR(ctx, acc.ID, asin)
+		if acr == "" {
+			market, err := lookupMarketplace(acc.Marketplace)
+			if err != nil {
+				continue
+			}
+			positions, cred, posErr := h.client.lastPositions(ctx, market, acc.Credentials, []string{asin})
+			acc.Credentials = cred
+			_ = h.store.saveAccount(ctx, acc)
+			if posErr != nil {
+				continue
+			}
+			acr = positions[asin].ACR
+			if acr != "" {
+				_ = h.store.putACR(ctx, acc.ID, asin, acr)
+			}
+		}
+		if acr == "" {
+			continue
+		}
+		market, err := lookupMarketplace(acc.Marketplace)
+		if err != nil {
+			continue
+		}
+		cred, err := h.client.putPosition(ctx, market, acc.Credentials, asin, acr, posMs)
+		acc.Credentials = cred
+		_ = h.store.saveAccount(ctx, acc)
+		if err != nil {
+			slog.Info("audible item push account skipped", "account", acc.ID, "error", err)
+			continue
+		}
+		pushed = true
+	}
+	if pushed {
+		h.remember(user.ID, book.ItemID, posMs, true)
+	}
 	return nil
 }
 
@@ -282,22 +325,15 @@ func (h *Handler) remember(userID, itemID string, posMs int64, pushed bool) {
 	h.items[key] = st
 }
 
-func (h *Handler) readyBook(ctx context.Context, user *auth.Principal, itemID string) (Account, libraryBook, string, error) {
-	acc, ok, err := h.store.loadAccount(ctx, user.ID)
-	if err != nil {
-		return Account{}, libraryBook{}, "", err
-	}
-	if !ok || !acc.Enabled {
-		return Account{}, libraryBook{}, "", nil
-	}
+func (h *Handler) readyBook(ctx context.Context, user *auth.Principal, itemID string) (libraryBook, string, error) {
 	book, err := h.bookByItem(ctx, itemID)
 	if err != nil {
-		return acc, libraryBook{}, "", err
+		return libraryBook{}, "", err
 	}
 	if book.ItemID == "" || !user.CanAccessItem(db.Val(book.LibraryID), bool(book.Explicit), book.Tags.V) {
-		return acc, book, "", nil
+		return book, "", nil
 	}
-	return acc, book, itemASIN(book), nil
+	return book, itemASIN(book), nil
 }
 
 func (h *Handler) bookByItem(ctx context.Context, itemID string) (libraryBook, error) {

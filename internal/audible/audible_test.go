@@ -46,6 +46,8 @@ type mockAudible struct {
 	lastASINs     []string
 	putBodies     []map[string]any
 	positions     map[string]Position
+	byToken       map[string]map[string]Position
+	nextADP       int
 	includeACR    bool
 	failLicense   bool
 	delay         time.Duration
@@ -61,6 +63,7 @@ func newMock(t *testing.T) (*mockAudible, *httptest.Server) {
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 	m := &mockAudible{
 		positions:     map[string]Position{},
+		byToken:       map[string]map[string]Position{},
 		includeACR:    true,
 		accessToken:   "access-1",
 		refreshToken:  "refresh-1",
@@ -83,6 +86,8 @@ func (m *mockAudible) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/auth/register":
 		m.registerHits++
+		m.nextADP++
+		adp := "adp-" + string(rune('0'+m.nextADP))
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"response": map[string]any{
 				"success": map[string]any{
@@ -93,7 +98,7 @@ func (m *mockAudible) serve(w http.ResponseWriter, r *http.Request) {
 							"expires_in":    3600,
 						},
 						"mac_dms": map[string]any{
-							"adp_token":          "adp-1",
+							"adp_token":          adp,
 							"device_private_key": m.privateKeyPEM,
 						},
 					},
@@ -129,6 +134,9 @@ func (m *mockAudible) serve(w http.ResponseWriter, r *http.Request) {
 		annots := make([]map[string]any, 0, len(asins))
 		for _, asin := range asins {
 			pos, ok := m.positions[asin]
+			if tokenPos, found := m.byToken[r.Header.Get("x-adp-token")]; found {
+				pos, ok = tokenPos[asin]
+			}
 			if !ok {
 				continue
 			}
@@ -212,6 +220,16 @@ func (r *rig) do(method, path, body string) *httptest.ResponseRecorder {
 	return w
 }
 
+func (r *rig) account() Account {
+	r.t.Helper()
+	accs, err := r.h.store.listAccounts(context.Background(), rootID)
+	testassert.NoError(r.t, err)
+	if len(accs) == 0 {
+		r.t.Fatal("no linked audible account")
+	}
+	return accs[0]
+}
+
 func (r *rig) connect() {
 	r.t.Helper()
 	start := r.do(http.MethodPost, "/api/me/audible/connect", `{"marketplace":"us"}`)
@@ -270,7 +288,7 @@ func TestCredentialEncryptionRoundTrip(t *testing.T) {
 	testassert.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 	acc := Account{
-		UserID: "u1", Marketplace: "us", Enabled: true, IntervalMinutes: 30,
+		ID: "acc-1", UserID: "u1", Label: "US", Marketplace: "us", Enabled: true,
 		Credentials: credentials{AccessToken: "tok-secret", RefreshToken: "ref-secret", ADPToken: "adp-secret", DevicePrivateKey: "pem-secret", DeviceSerial: "serial"},
 	}
 	testassert.NoError(t, st.saveAccount(context.Background(), acc))
@@ -279,15 +297,15 @@ func TestCredentialEncryptionRoundTrip(t *testing.T) {
 	if strings.Contains(string(raw), "tok-secret") || strings.Contains(string(raw), "ref-secret") || strings.Contains(string(raw), "adp-secret") {
 		t.Fatal("sidecar database stored credentials in plaintext")
 	}
-	got, ok, err := st.loadAccount(context.Background(), "u1")
+	got, ok, err := st.loadAccount(context.Background(), "u1", "acc-1")
 	testassert.NoError(t, err)
-	if !ok || got.Credentials.AccessToken != "tok-secret" || got.IntervalMinutes != 30 {
+	if !ok || got.Credentials.AccessToken != "tok-secret" {
 		t.Fatalf("loaded %+v", got)
 	}
 	other, err := openStore(filepath.Join(dir, "audible.sqlite"), []byte("wrong-secret"))
 	testassert.NoError(t, err)
 	t.Cleanup(func() { _ = other.Close() })
-	if _, _, err := other.loadAccount(context.Background(), "u1"); err == nil {
+	if _, _, err := other.loadAccount(context.Background(), "u1", "acc-1"); err == nil {
 		t.Fatal("wrong secret decrypted credentials")
 	}
 }
@@ -310,7 +328,7 @@ func TestConnectCompleteDisconnectAndStatusHidesSecrets(t *testing.T) {
 	}
 	var st Status
 	testassert.NoError(t, json.Unmarshal(status.Body.Bytes(), &st))
-	if !st.Connected || st.Marketplace != "us" || !st.Enabled || st.IntervalMinutes != 0 || st.PullTimeoutSeconds != 3 {
+	if !st.Connected || len(st.Accounts) != 1 || st.Accounts[0].Marketplace != "us" || st.Accounts[0].Label != "US" || !st.Enabled || st.IntervalMinutes != 0 || st.PullTimeoutSeconds != 3 {
 		t.Fatalf("status %+v", st)
 	}
 	page := httptest.NewRecorder()
@@ -345,27 +363,27 @@ func TestEnableDisableAndInterval(t *testing.T) {
 	if bad.Code != 400 {
 		t.Fatalf("short interval status %d", bad.Code)
 	}
-	acc, ok, err := r.h.store.loadAccount(context.Background(), rootID)
+	settings, err := r.h.store.loadSettings(context.Background(), rootID)
 	testassert.NoError(t, err)
-	if !ok || acc.Enabled {
-		t.Fatal("account should be disabled")
+	if settings.Enabled {
+		t.Fatal("user sync should be disabled")
 	}
-	if due(acc, time.Now()) {
+	if due(settings, time.Now()) {
 		t.Fatal("disabled account should not be due")
 	}
-	acc.Enabled = true
-	acc.IntervalMinutes = 0
-	if due(acc, time.Now()) {
+	settings.Enabled = true
+	settings.IntervalMinutes = 0
+	if due(settings, time.Now()) {
 		t.Fatal("sweep off should not be due")
 	}
-	acc.Enabled = true
-	acc.IntervalMinutes = 15
-	acc.LastSyncAt = time.Now().Add(-20 * time.Minute).UnixMilli()
-	if !due(acc, time.Now()) {
+	settings.Enabled = true
+	settings.IntervalMinutes = 15
+	settings.LastSyncAt = time.Now().Add(-20 * time.Minute).UnixMilli()
+	if !due(settings, time.Now()) {
 		t.Fatal("enabled account past its interval should be due")
 	}
-	acc.LastSyncAt = time.Now().UnixMilli()
-	if due(acc, time.Now()) {
+	settings.LastSyncAt = time.Now().UnixMilli()
+	if due(settings, time.Now()) {
 		t.Fatal("recent sync should not be due")
 	}
 }
@@ -373,8 +391,7 @@ func TestEnableDisableAndInterval(t *testing.T) {
 func TestTokenRefreshBeforeAPI(t *testing.T) {
 	r := newRig(t)
 	r.connect()
-	acc, _, err := r.h.store.loadAccount(context.Background(), rootID)
-	testassert.NoError(t, err)
+	acc := r.account()
 	acc.Credentials.ExpiresAt = time.Now().Add(-time.Minute).UnixMilli()
 	testassert.NoError(t, r.h.store.saveAccount(context.Background(), acc))
 	r.mock.positions["B00TEST001"] = Position{ASIN: "B00TEST001", PositionMs: 12000, LastUpdated: time.Now().UnixMilli(), Status: "Exists", ACR: "ACR1"}
@@ -385,8 +402,7 @@ func TestTokenRefreshBeforeAPI(t *testing.T) {
 	if r.mock.refreshHits == 0 {
 		t.Fatal("expired access token was not refreshed")
 	}
-	got, _, err := r.h.store.loadAccount(context.Background(), rootID)
-	testassert.NoError(t, err)
+	got := r.account()
 	if got.Credentials.AccessToken != "access-2" {
 		t.Fatalf("refreshed token not persisted: %s", got.Credentials.AccessToken)
 	}
@@ -491,10 +507,9 @@ func TestChunkedLastPositions(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		asins = append(asins, "B00CHUNK"+string([]byte{'0' + byte(i/10), '0' + byte(i%10)}))
 	}
-	acc, _, err := r.h.store.loadAccount(context.Background(), rootID)
-	testassert.NoError(t, err)
+	acc := r.account()
 	market, _ := lookupMarketplace("us")
-	_, _, err = r.h.client.lastPositions(context.Background(), market, acc.Credentials, asins)
+	_, _, err := r.h.client.lastPositions(context.Background(), market, acc.Credentials, asins)
 	testassert.NoError(t, err)
 	if r.mock.getHits < 2 {
 		t.Fatalf("expected chunked GETs, hits=%d", r.mock.getHits)
@@ -589,15 +604,15 @@ func TestThrottledPushAndFlushOnClose(t *testing.T) {
 func TestScheduledSweepDefaultsOff(t *testing.T) {
 	r := newRig(t)
 	r.connect()
-	acc, ok, err := r.h.store.loadAccount(context.Background(), rootID)
+	settings, err := r.h.store.loadSettings(context.Background(), rootID)
 	testassert.NoError(t, err)
-	if !ok || acc.IntervalMinutes != 0 {
-		t.Fatalf("new account sweep interval = %d", acc.IntervalMinutes)
+	if settings.IntervalMinutes != 0 {
+		t.Fatalf("new account sweep interval = %d", settings.IntervalMinutes)
 	}
-	if due(acc, time.Now().Add(24*time.Hour)) {
+	if due(settings, time.Now().Add(24*time.Hour)) {
 		t.Fatal("default-off sweep became due")
 	}
-	enabled, err := r.h.store.listEnabled(context.Background())
+	enabled, err := r.h.store.listDueUsers(context.Background())
 	testassert.NoError(t, err)
 	if len(enabled) != 0 {
 		t.Fatalf("scheduler listed %d accounts with sweep off", len(enabled))
@@ -612,18 +627,34 @@ func TestMigrateExistingSidecar(t *testing.T) {
 	_, err = raw.Exec(`CREATE TABLE accounts (
 	  user_id TEXT PRIMARY KEY, marketplace TEXT NOT NULL, credentials BLOB NOT NULL,
 	  enabled INTEGER NOT NULL DEFAULT 1, interval_minutes INTEGER NOT NULL DEFAULT 60,
-	  last_sync_at INTEGER, last_result TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`)
+	  pull_timeout_seconds INTEGER NOT NULL DEFAULT 3,
+	  last_sync_at INTEGER, last_result TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+	  CREATE TABLE acr_cache (user_id TEXT NOT NULL, asin TEXT NOT NULL, acr TEXT NOT NULL, PRIMARY KEY (user_id, asin));`)
+	testassert.NoError(t, err)
+	blob, err := encrypt(deriveKey([]byte(secret)), []byte(`{"accessToken":"legacy-token","refreshToken":"legacy-refresh","adpToken":"legacy-adp","devicePrivateKey":"legacy-key"}`))
+	testassert.NoError(t, err)
+	_, err = raw.Exec(`INSERT INTO accounts(user_id, marketplace, credentials, enabled, interval_minutes, pull_timeout_seconds, created_at, updated_at) VALUES('u1','uk',?,1,60,7,1,1)`, blob)
+	testassert.NoError(t, err)
+	_, err = raw.Exec(`INSERT INTO acr_cache(user_id, asin, acr) VALUES('u1','B00LEGACY01','ACR-LEGACY')`)
 	testassert.NoError(t, err)
 	testassert.NoError(t, raw.Close())
 	st, err := openStore(path, []byte(secret))
 	testassert.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
-	acc := Account{UserID: "u1", Marketplace: "us", Enabled: true, IntervalMinutes: 60, Credentials: credentials{AccessToken: "a", RefreshToken: "r", ADPToken: "d", DevicePrivateKey: "k"}}
-	testassert.NoError(t, st.saveAccount(context.Background(), acc))
-	got, ok, err := st.loadAccount(context.Background(), "u1")
+	settings, err := st.loadSettings(context.Background(), "u1")
 	testassert.NoError(t, err)
-	if !ok || got.IntervalMinutes != 60 || got.PullTimeoutSeconds != 3 {
-		t.Fatalf("migrated account %+v", got)
+	if !settings.Enabled || settings.IntervalMinutes != 60 || settings.PullTimeoutSeconds != 7 {
+		t.Fatalf("migrated settings %+v", settings)
+	}
+	accs, err := st.listAccounts(context.Background(), "u1")
+	testassert.NoError(t, err)
+	if len(accs) != 1 || accs[0].Label != "UK" || accs[0].Marketplace != "uk" || accs[0].Credentials.AccessToken != "legacy-token" {
+		t.Fatalf("migrated accounts %+v", accs)
+	}
+	acr, err := st.cachedACR(context.Background(), accs[0].ID, "B00LEGACY01")
+	testassert.NoError(t, err)
+	if acr != "ACR-LEGACY" {
+		t.Fatalf("migrated acr %q", acr)
 	}
 }
 
@@ -645,10 +676,10 @@ func TestPullTimeoutSetting(t *testing.T) {
 	if bad := r.do(http.MethodPatch, "/api/me/audible", `{"pullTimeoutSeconds":31}`); bad.Code != 400 {
 		t.Fatalf("long timeout status %d", bad.Code)
 	}
-	acc, _, err := r.h.store.loadAccount(context.Background(), rootID)
+	settings, err := r.h.store.loadSettings(context.Background(), rootID)
 	testassert.NoError(t, err)
-	if acc.PullTimeoutSeconds != 10 {
-		t.Fatalf("stored timeout %d", acc.PullTimeoutSeconds)
+	if settings.PullTimeoutSeconds != 10 {
+		t.Fatalf("stored timeout %d", settings.PullTimeoutSeconds)
 	}
 }
 
@@ -666,6 +697,101 @@ func TestPullItemHonorsTimeout(t *testing.T) {
 	r.h.PullItem(context.Background(), r.user(), novelItem, "")
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("pull waited %s, want about 1s", elapsed)
+	}
+}
+
+func TestMultiAccountLifecycleAndIsolation(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	first := r.account()
+	r.do(http.MethodPost, "/api/me/audible/connect", `{"marketplace":"uk","label":"UK Family"}`)
+	done := r.do(http.MethodPost, "/api/me/audible/complete", `{"redirectUrl":"https://www.amazon.co.uk/ap/maplanding?openid.oa2.authorization_code=AUTH2","label":"UK Family"}`)
+	if done.Code != 200 {
+		t.Fatalf("second complete %d %s", done.Code, done.Body.String())
+	}
+	r.wait()
+	var st Status
+	testassert.NoError(t, json.Unmarshal(done.Body.Bytes(), &st))
+	if len(st.Accounts) != 2 || st.Accounts[1].Label != "UK Family" || st.Accounts[1].Marketplace != "uk" {
+		t.Fatalf("accounts %+v", st.Accounts)
+	}
+	renamed := r.do(http.MethodPatch, "/api/me/audible/accounts/"+first.ID, `{"label":"US Personal","enabled":false}`)
+	if renamed.Code != 200 {
+		t.Fatalf("rename %d %s", renamed.Code, renamed.Body.String())
+	}
+	testassert.NoError(t, json.Unmarshal(renamed.Body.Bytes(), &st))
+	if st.Accounts[0].Label != "US Personal" || st.Accounts[0].Enabled {
+		t.Fatalf("updated account %+v", st.Accounts[0])
+	}
+	removed := r.do(http.MethodDelete, "/api/me/audible/accounts/"+st.Accounts[1].ID, "")
+	if removed.Code != 200 {
+		t.Fatalf("remove %d %s", removed.Code, removed.Body.String())
+	}
+	testassert.NoError(t, json.Unmarshal(removed.Body.Bytes(), &st))
+	if len(st.Accounts) != 1 {
+		t.Fatalf("remaining %+v", st.Accounts)
+	}
+
+	listener := "f6af59cf-3988-45fe-b0ad-81420a953f9d"
+	req := httptest.NewRequest(http.MethodPatch, "/api/me/audible/accounts/"+first.ID, strings.NewReader(`{"label":"stolen"}`))
+	req.Header.Set("Content-Type", "application/json")
+	var row db.User
+	testassert.NoError(t, r.db.Get(context.Background(), &row, `SELECT * FROM users WHERE id = ?`, listener))
+	w := httptest.NewRecorder()
+	r.mux.ServeHTTP(w, req.WithContext(auth.WithUser(req.Context(), auth.NewPrincipal(row))))
+	if w.Code != 404 {
+		t.Fatalf("other user patch status %d", w.Code)
+	}
+}
+
+func TestASINRoutingAcrossAccounts(t *testing.T) {
+	r := newRig(t)
+	r.connect()
+	r.do(http.MethodPost, "/api/me/audible/connect", `{"marketplace":"uk"}`)
+	done := r.do(http.MethodPost, "/api/me/audible/complete", `{"redirectUrl":"https://www.amazon.co.uk/ap/maplanding?openid.oa2.authorization_code=AUTH2"}`)
+	if done.Code != 200 {
+		t.Fatalf("second complete %d %s", done.Code, done.Body.String())
+	}
+	r.wait()
+	accs, err := r.h.store.listAccounts(context.Background(), rootID)
+	testassert.NoError(t, err)
+	if len(accs) != 2 {
+		t.Fatalf("accounts %d", len(accs))
+	}
+	now := time.Now().UnixMilli()
+	r.mock.mu.Lock()
+	r.mock.byToken[accs[0].Credentials.ADPToken] = map[string]Position{
+		"B00TEST001": {ASIN: "B00TEST001", PositionMs: 11000, LastUpdated: now, Status: "Exists", ACR: "ACR-A1"},
+		"B00TEST003": {ASIN: "B00TEST003", PositionMs: 10000, LastUpdated: now - 20000, Status: "Exists", ACR: "ACR-A3"},
+	}
+	r.mock.byToken[accs[1].Credentials.ADPToken] = map[string]Position{
+		"B00TEST002": {ASIN: "B00TEST002", PositionMs: 22000, LastUpdated: now, Status: "Exists", ACR: "ACR-B2"},
+		"B00TEST003": {ASIN: "B00TEST003", PositionMs: 33000, LastUpdated: now, Status: "Exists", ACR: "ACR-B3"},
+	}
+	r.mock.mu.Unlock()
+	var libraryID, folderID string
+	testassert.NoError(t, r.db.Get(context.Background(), &libraryID, `SELECT libraryId FROM libraryItems WHERE id = ?`, novelItem))
+	testassert.NoError(t, r.db.Get(context.Background(), &folderID, `SELECT libraryFolderId FROM libraryItems WHERE id = ?`, novelItem))
+	_, err = r.db.Exec(context.Background(), `INSERT INTO books(id, title, asin, duration, createdAt, updatedAt) VALUES('book-shared','Shared','B00TEST003',100,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`)
+	testassert.NoError(t, err)
+	_, err = r.db.Exec(context.Background(), `INSERT INTO libraryItems(id, mediaId, mediaType, libraryId, libraryFolderId, createdAt, updatedAt) VALUES('item-shared','book-shared','book',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, libraryID, folderID)
+	testassert.NoError(t, err)
+	sync := r.do(http.MethodPost, "/api/me/audible/sync", "")
+	if sync.Code != 200 {
+		t.Fatalf("sync %d %s", sync.Code, sync.Body.String())
+	}
+	var novel, saga, shared float64
+	testassert.NoError(t, r.db.Get(context.Background(), &novel, `SELECT currentTime FROM mediaProgresses WHERE userId = ? AND mediaItemId = ?`, rootID, novelBook))
+	testassert.NoError(t, r.db.Get(context.Background(), &saga, `SELECT currentTime FROM mediaProgresses WHERE userId = ? AND mediaItemId = ?`, rootID, sagaBook))
+	testassert.NoError(t, r.db.Get(context.Background(), &shared, `SELECT currentTime FROM mediaProgresses WHERE userId = ? AND mediaItemId = 'book-shared'`, rootID))
+	if novel != 11 {
+		t.Fatalf("account A asin progress = %v", novel)
+	}
+	if saga != 22 {
+		t.Fatalf("account B asin progress = %v", saga)
+	}
+	if shared != 33 {
+		t.Fatalf("newest shared asin progress = %v", shared)
 	}
 }
 
