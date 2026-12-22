@@ -69,7 +69,7 @@ The deliberate differences from the pre-rewrite Go build are listed in
 
 ## Packages
 
-`cmd/monstrobook` plus 32 packages under `internal/` and the test helper
+`cmd/monstrobook` plus 34 packages under `internal/` and the test helper
 `db/dbtest` (the module is `monstrobook`). The list is in import order: a package may import
 only packages below it. The compiler rejects cycles; there is no other
 layering tool. This order was derived from the real import graph
@@ -119,8 +119,10 @@ deviceinfo user-agent parsing
 ids        id generation
 logging    slog handler: console, daily files, ring buffer, socket listeners
 media      ffprobe/ffmpeg, file kinds
+testassert test-only status and error assertion helpers (stdlib only)
 text       collation and sort keys, title prefixes, name parsing, HTML cleaning, edit distance
 version    the upstream version string
+webui      optional embedded static web UI (-tags embedui)
 ```
 
 Oracle verification tests live under `testmachine/oracle/` (build tag `oracle`).

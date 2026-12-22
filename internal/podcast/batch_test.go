@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"monstrobook/internal/db"
@@ -188,4 +190,123 @@ func jsonEqual(t *testing.T, got []byte, want string) bool {
 	ga, _ := json.Marshal(a)
 	gb, _ := json.Marshal(b)
 	return string(ga) == string(gb)
+}
+
+func TestBatchDownloadSanitizesAndScopesNesting(t *testing.T) {
+	r := newRig(t)
+	ids := episodeIDs(t, r)
+
+	// Create a second podcast with one episode that has no downloadable audio file.
+	const pod2Item = "22222222-2222-4222-8222-222222222222"
+	const pod2ID = "33333333-3333-4333-8333-333333333333"
+	const pod2EpNoFile = "44444444-4444-4444-8444-444444444444"
+	const now = "2024-01-01 00:00:00.000 +00:00"
+	r.sql(t, `INSERT INTO podcasts(id, title, tags, genres, numEpisodes, createdAt, updatedAt) VALUES(?, 'Pod Two', '[]', '[]', 1, ?, ?)`, pod2ID, now, now)
+	r.sql(t, `INSERT INTO libraryItems(id, ino, path, relPath, mediaId, mediaType, isFile, isMissing, isInvalid, size, libraryFiles, extraData, title, titleIgnorePrefix, libraryId, createdAt, updatedAt) VALUES(?, 'ino-p2', ?, 'Pod Two', ?, 'podcast', 0, 0, 0, 0, '[]', '{}', 'Pod Two', 'Pod Two', ?, ?, ?)`,
+		pod2Item, filepath.Join(r.root, "Pod Two"), pod2ID, testLib, now, now)
+	r.sql(t, `INSERT INTO podcastEpisodes(id, podcastId, title, audioFile, chapters, extraData, createdAt, updatedAt) VALUES(?, ?, 'Empty Ep', '{"metadata":{"path":"","filename":""}}', '[]', '{}', ?, ?)`,
+		pod2EpNoFile, pod2ID, now, now)
+
+	// Put path traversal / slash / dot-dot metadata.filename on downloadable episodes of testItem.
+	f0 := filepath.Join(r.root, "ep0.mp3")
+	f1 := filepath.Join(r.root, "ep1.mp3")
+	f2 := filepath.Join(r.root, "ep2.mp3")
+	for _, f := range []string{f0, f1, f2} {
+		if err := os.WriteFile(f, []byte("audio"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setAudio(t, r, ids[0], f0, "../../evil/ep0.mp3")
+	setAudio(t, r, ids[1], f1, "..")
+	setAudio(t, r, ids[2], f2, "/")
+
+	// Include pod2Item's fileless episode in refs: only one podcast has downloadable files,
+	// so entries must NOT be nested in a podcast folder, and filenames must be sanitized.
+	w := r.serve(t, "trial-listener", "POST", "/api/podcasts/episodes/batch/download",
+		refsJSON(testItem, ids[0], testItem, ids[1], testItem, ids[2], pod2Item, pod2EpNoFile))
+	if w.Code != 200 {
+		t.Fatalf("download: %d %s", w.Code, w.Body)
+	}
+	archive, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range archive.File {
+		if strings.Contains(f.Name, "/") || strings.Contains(f.Name, "..") {
+			t.Fatalf("unsanitized or unexpectedly nested zip entry %q", f.Name)
+		}
+		names = append(names, f.Name)
+	}
+	if !slices.Equal(names, []string{"ep0.mp3", "ep1.mp3", "ep2.mp3"}) {
+		t.Fatalf("entries = %v, want [ep0.mp3 ep1.mp3 ep2.mp3]", names)
+	}
+
+	// Now give pod2EpNoFile a file and set pod2Item.path to ".." so multi-podcast nesting
+	// falls back to pod2Item ID instead of "../".
+	f3 := filepath.Join(r.root, "ep3.mp3")
+	if err := os.WriteFile(f3, []byte("audio3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setAudio(t, r, pod2EpNoFile, f3, "nested/ep3.mp3")
+	r.sql(t, `UPDATE libraryItems SET path='..' WHERE id=?`, pod2Item)
+	w = r.serve(t, "trial-listener", "POST", "/api/podcasts/episodes/batch/download",
+		refsJSON(testItem, ids[0], pod2Item, pod2EpNoFile))
+	if w.Code != 200 {
+		t.Fatalf("multi-podcast download: %d %s", w.Code, w.Body)
+	}
+	archive, err = zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	names = nil
+	for _, f := range archive.File {
+		if strings.Contains(f.Name, "..") {
+			t.Fatalf("zip entry contains ..: %q", f.Name)
+		}
+		names = append(names, f.Name)
+	}
+	wantPod1 := filepath.Base(r.root) + "/ep0.mp3"
+	wantPod2 := pod2Item + "/ep3.mp3"
+	if !slices.Equal(names, []string{wantPod1, wantPod2}) {
+		t.Fatalf("multi-podcast entries = %v, want [%s %s]", names, wantPod1, wantPod2)
+	}
+}
+
+func TestBatchDownloadAbortsMidStreamFailure(t *testing.T) {
+	r := newRig(t)
+	ids := episodeIDs(t, r)
+	// Point to a file that vanishes when opened? We can use an unreadable file (0000)
+	// so os.Stat succeeds before Flush, then os.Open fails during addFileToZip.
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0000 file permissions")
+	}
+	unreadable := filepath.Join(r.root, "locked.mp3")
+	if err := os.WriteFile(unreadable, []byte("secret"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	setAudio(t, r, ids[0], unreadable, "locked.mp3")
+
+	var panicked any
+	func() {
+		defer func() { panicked = recover() }()
+		_ = r.serve(t, "trial-listener", "POST", "/api/podcasts/episodes/batch/download", refsJSON(testItem, ids[0]))
+	}()
+	if panicked != http.ErrAbortHandler {
+		t.Fatalf("mid-stream open error panic = %v, want http.ErrAbortHandler", panicked)
+	}
+}
+
+func TestBatchPreserves413RequestEntityTooLarge(t *testing.T) {
+	r := newRig(t)
+	// Over 1 MiB for decodeEpisodes (batchGet)
+	bigGet := `{"episodes":[{"libraryItemId":"` + strings.Repeat("a", (1<<20)+64) + `","episodeId":"x"}]}`
+	if w := r.serve(t, "trial-listener", "POST", "/api/podcasts/episodes/batch/get", bigGet); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("batchGet oversized = %d %s, want 413", w.Code, w.Body)
+	}
+	// Over 8 MiB for batchUpdate
+	bigUpdate := `[{"libraryItemId":"` + strings.Repeat("a", (8<<20)+64) + `","episodeId":"x","payload":{}}]`
+	if w := r.serve(t, "trial-root", "POST", "/api/podcasts/episodes/batch/update", bigUpdate); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("batchUpdate oversized = %d %s, want 413", w.Code, w.Body)
+	}
 }

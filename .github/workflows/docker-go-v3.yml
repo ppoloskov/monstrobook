@@ -1,7 +1,7 @@
 name: Build and Push Go Docker Image (v3 React UI)
 
 # Builds ghcr.io/<owner>/monstrobook:v3: the official v3 React web client
-# (ghcr.io/advplyr/audiobookshelf:v3) served by the Monstrobook Go server.
+# (ghcr.io/advplyr/audiobookshelf:3.0.0) served by the Monstrobook Go server.
 # Pull requests build the image without pushing.
 
 on:
@@ -80,12 +80,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve build version
+        id: ver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            echo "version=${REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.1.0" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile.v3
           build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
             VCS_REF=${{ github.sha }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}

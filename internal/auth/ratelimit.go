@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"log/slog"
 	"maps"
 	"net/http"
 	"sync"
@@ -41,9 +42,6 @@ const maxLimiterClients = 10000
 
 func (l *limiter) disabled() bool { return l.max <= 0 || l.window <= 0 }
 
-// bucket returns key's bucket; l.mu must be held.
-func (l *limiter) bucket(key string, now time.Time) *rate.Limiter { return l.client(key, now).lim }
-
 // client returns key's entry; l.mu must be held.
 func (l *limiter) client(key string, now time.Time) *limiterClient {
 	if now.Sub(l.swept) >= l.window {
@@ -58,29 +56,28 @@ func (l *limiter) client(key string, now time.Time) *limiterClient {
 		if len(l.clients) >= maxLimiterClients {
 			var oldest string
 			var oldestSeen time.Time
+			found := false
 			for k, entry := range l.clients {
-				if oldest == "" || entry.lastSeen.Before(oldestSeen) {
-					oldest, oldestSeen = k, entry.lastSeen
+				if entry.pending == 0 && (!found || entry.lastSeen.Before(oldestSeen)) {
+					oldest, oldestSeen, found = k, entry.lastSeen, true
 				}
 			}
-			delete(l.clients, oldest)
+			if !found {
+				for k, entry := range l.clients {
+					if !found || entry.lastSeen.Before(oldestSeen) {
+						oldest, oldestSeen, found = k, entry.lastSeen, true
+					}
+				}
+			}
+			if found {
+				delete(l.clients, oldest)
+			}
 		}
 		c = &limiterClient{lim: rate.NewLimiter(rate.Limit(float64(l.max)/l.window.Seconds()), l.max)}
 		l.clients[key] = c
 	}
 	c.lastSeen = now
 	return c
-}
-
-// blocked reports whether key has no failures left in the window.
-func (l *limiter) blocked(key string) bool {
-	if l.disabled() {
-		return false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := time.Now()
-	return l.bucket(key, now).TokensAt(now) < 1
 }
 
 // reserve holds one of key's failures while a request runs (upstream counts
@@ -107,17 +104,6 @@ func (l *limiter) reserve(key string) (done func(failed bool), ok bool) {
 			c.lim.AllowN(time.Now(), 1)
 		}
 	}, true
-}
-
-// fail spends one of key's failures.
-func (l *limiter) fail(key string) {
-	if l.disabled() {
-		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := time.Now()
-	l.bucket(key, now).AllowN(now, 1)
 }
 
 // statusWriter records the status a handler answered with.
@@ -149,6 +135,7 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (l *limiter) limit(w http.ResponseWriter, r *http.Request, key, message string, h httpx.Handler) error {
 	done, ok := l.reserve(key)
 	if !ok {
+		slog.Warn("rate limit exceeded", "method", r.Method, "path", r.URL.Path, "key", key)
 		return jsonError(w, r, http.StatusTooManyRequests, message)
 	}
 	sw := &statusWriter{ResponseWriter: w}

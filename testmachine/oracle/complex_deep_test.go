@@ -221,7 +221,7 @@ func TestOracleDeepOIDCCallbackAndMobilePKCE(t *testing.T) {
 }
 
 // TestOracleDeepBackupUploadAndApply exercises creating, downloading, deleting,
-// multipart uploading, and applying a backup archive on both TS v2.37.2 and Go.
+// multipart uploading, and applying a backup archive on both TS v3.0.0 and Go.
 func TestOracleDeepBackupUploadAndApply(t *testing.T) {
 	tw := StartTwin(t, Options{NoSockets: true})
 	tsRoot, goRoot := tw.TS.Token(t, "root"), tw.Go.Token(t, "root")

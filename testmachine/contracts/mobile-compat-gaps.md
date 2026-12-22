@@ -1,5 +1,12 @@
 # Mobile compatibility gaps and test plan
 
+> **Historical note:** The Go package paths and test names in this `2026-11-04`
+> plan (`internal/httputil`, `internal/catalog`, `internal/playback/playback.go`,
+> `internal/contracttest`, `tools/clientusage`) predate the package rewrite (see
+> [ARCHITECTURE.md](../../ARCHITECTURE.md) for current packages). `MaxPayloadBytes`
+> (`1000000` bytes in `internal/realtime/eio.go`) and ETag/304 conditional GET
+> support have since been implemented.
+
 2026-11-04; planning evidence, **no runtime fixes or device acceptance**.
 Source-backed client requirements live in [mobile-client-audit.md](mobile-client-audit.md).
 The following distinguish coverage gaps/code facts from reproduced bugs.

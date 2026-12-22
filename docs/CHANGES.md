@@ -177,7 +177,7 @@ rewrite (`git log 7051b3e5..HEAD`).
 - Saving personal e-reader devices only replaces devices that are limited to
   the caller (`specificUsers` with just that user); it no longer deletes shared
   devices that list a single user.
-- A non-root admin can no longer delete an API key owned by root (403).
+- A non-root admin can no longer delete an API key owned by root (403; now matched upstream in v3.0.0).
 - Usernames are unique case-insensitively, as login already matched them.
 
 ## Audiobookshelf v2.39.0

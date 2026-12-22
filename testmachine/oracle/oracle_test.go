@@ -41,7 +41,7 @@ func TestMain(m *testing.M) {
 
 // TestOracleRouteMatrix probes every non-skipped upstream route in routes.json
 // across unauthenticated, invalid-token, non-admin, missing-ID, and bad-JSON
-// requests against live TS v2.37.2 and Go in parallel.
+// requests against live TS v3.0.0 and Go in parallel.
 func TestOracleRouteMatrix(t *testing.T) {
 	manifest, err := LoadRouteManifest("routes.json")
 	if err != nil {
@@ -55,7 +55,7 @@ func TestOracleRouteMatrix(t *testing.T) {
 }
 
 // TestOracleFlows discovers and runs every declarative JSON flow cassette under
-// flows/*.json against live TS v2.37.2 and Go in parallel.
+// flows/*.json against live TS v3.0.0 and Go in parallel.
 func TestOracleFlows(t *testing.T) {
 	entries, err := os.ReadDir("flows")
 	if err != nil {

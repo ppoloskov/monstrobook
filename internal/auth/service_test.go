@@ -405,6 +405,22 @@ func TestChangePasswordAndInvalidateSessions(t *testing.T) {
 	}
 }
 
+func (l *limiter) fail(key string) {
+	if done, ok := l.reserve(key); ok {
+		done(true)
+	}
+}
+
+func (l *limiter) blocked(key string) bool {
+	if l.disabled() {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	return l.client(key, now).lim.TokensAt(now) < 1
+}
+
 func TestRateLimit(t *testing.T) {
 	_, _, mux := newService(t, func(c *config.Config, _ *db.DB) { c.Auth.RateMax, c.Auth.RateWindow = 3, time.Hour })
 	attempt := func(ip, body string) int {
@@ -639,6 +655,70 @@ func TestRateLimiterCapsClients(t *testing.T) {
 	if !l.swept.Equal(initialSwept) {
 		t.Fatalf("full sweep ran prematurely at capacity before sweepInterval elapsed")
 	}
+}
+
+func TestRateLimiterEvictsEmptyKeyAtCapacity(t *testing.T) {
+	l := newLimiter(5, 10*time.Minute)
+	base := time.Now()
+
+	l.mu.Lock()
+	l.client("", base.Add(-2*time.Hour))
+	for i := range maxLimiterClients - 1 {
+		key := fmt.Sprintf("user-%d", i)
+		l.client(key, base.Add(-time.Hour+time.Duration(i)*time.Millisecond))
+	}
+	// Adding a new key at capacity must evict "", the oldest entry.
+	l.client("overflow", base)
+	defer l.mu.Unlock()
+
+	if len(l.clients) != maxLimiterClients {
+		t.Fatalf("clients map size = %d, want %d", len(l.clients), maxLimiterClients)
+	}
+	if _, ok := l.clients[""]; ok {
+		t.Fatal("expected oldest empty key \"\" to be evicted")
+	}
+	if _, ok := l.clients["overflow"]; !ok {
+		t.Fatal("expected new key overflow to be present")
+	}
+}
+
+func TestRateLimiterEvictsIdleBeforePendingAtCapacity(t *testing.T) {
+	l := newLimiter(5, 10*time.Minute)
+	base := time.Now()
+
+	donePending, ok := l.reserve("in-flight")
+	if !ok {
+		t.Fatal("expected reserve for in-flight to succeed")
+	}
+	defer donePending(false)
+
+	l.mu.Lock()
+	// Make in-flight the oldest overall, and idle-oldest the oldest idle entry.
+	l.clients["in-flight"].lastSeen = base.Add(-3 * time.Hour)
+	l.client("idle-oldest", base.Add(-2*time.Hour))
+	for i := range maxLimiterClients - 2 {
+		key := fmt.Sprintf("user-%d", i)
+		l.client(key, base.Add(-time.Hour+time.Duration(i)*time.Millisecond))
+	}
+	l.client("overflow", base)
+
+	if len(l.clients) != maxLimiterClients {
+		l.mu.Unlock()
+		t.Fatalf("clients map size = %d, want %d", len(l.clients), maxLimiterClients)
+	}
+	if c, ok := l.clients["in-flight"]; !ok || c.pending != 1 {
+		l.mu.Unlock()
+		t.Fatalf("expected in-flight entry with pending=1 to be preserved, got %+v (ok=%v)", c, ok)
+	}
+	if _, ok := l.clients["idle-oldest"]; ok {
+		l.mu.Unlock()
+		t.Fatal("expected idle-oldest entry to be evicted instead of in-flight entry")
+	}
+	if _, ok := l.clients["overflow"]; !ok {
+		l.mu.Unlock()
+		t.Fatal("expected new key overflow to be present")
+	}
+	l.mu.Unlock()
 }
 
 func TestLogoutRevokesGraceToken(t *testing.T) {

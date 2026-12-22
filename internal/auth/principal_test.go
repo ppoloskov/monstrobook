@@ -69,6 +69,23 @@ func TestActionFlagsNeedAnActiveUser(t *testing.T) {
 	}
 }
 
+func TestCanCreateEreaderNeedsActiveUser(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		p    *Principal
+		want bool
+	}{
+		{"active with permission", principal("user", true, db.Permissions{CreateEreader: true}), true},
+		{"inactive with permission", principal("user", false, db.Permissions{CreateEreader: true}), false},
+		{"active without permission", principal("user", true, db.Permissions{}), false},
+		{"nil", nil, false},
+	} {
+		if got := tc.p.CanCreateEreader(); got != tc.want {
+			t.Errorf("%s: CanCreateEreader() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestLibraryRules(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

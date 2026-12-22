@@ -93,3 +93,65 @@ func TestUploadPathLookupsPerPlatform(t *testing.T) {
 		})
 	}
 }
+
+func TestRollbackUploadPreservesConcurrentFilesAndRemovesEmptyCreated(t *testing.T) {
+	t.Run("preserves concurrently added file in newly created directory", func(t *testing.T) {
+		root := t.TempDir()
+		authorDir := filepath.Join(root, "Author")
+		bookDir := filepath.Join(authorDir, "Book")
+		firstCreated, err := createUploadDir(bookDir)
+		testassert.NoError(t, err)
+		if firstCreated != authorDir {
+			t.Fatalf("firstCreated = %q, want %q", firstCreated, authorDir)
+		}
+
+		ownFile := filepath.Join(bookDir, "own.mp3")
+		testassert.NoError(t, reserveUploadFile(ownFile))
+		concurrentFile := filepath.Join(bookDir, "concurrent.mp3")
+		testassert.NoError(t, os.WriteFile(concurrentFile, []byte("committed"), 0o644))
+
+		rollbackUpload(bookDir, firstCreated, true, []string{ownFile})
+
+		if _, err := os.Stat(ownFile); !os.IsNotExist(err) {
+			t.Fatalf("expected rolled-back file %q to be removed, stat err = %v", ownFile, err)
+		}
+		if data, err := os.ReadFile(concurrentFile); err != nil || string(data) != "committed" {
+			t.Fatalf("expected concurrent file %q to survive, data=%q err=%v", concurrentFile, data, err)
+		}
+	})
+
+	t.Run("removes newly created dir when empty and parent already existed", func(t *testing.T) {
+		root := t.TempDir()
+		bookDir := filepath.Join(root, "Book")
+		firstCreated, err := createUploadDir(bookDir)
+		testassert.NoError(t, err)
+		if firstCreated != "" {
+			t.Fatalf("firstCreated = %q, want empty", firstCreated)
+		}
+
+		ownFile := filepath.Join(bookDir, "own.mp3")
+		testassert.NoError(t, reserveUploadFile(ownFile))
+
+		rollbackUpload(bookDir, firstCreated, true, []string{ownFile})
+
+		if _, err := os.Stat(bookDir); !os.IsNotExist(err) {
+			t.Fatalf("expected empty created dir %q to be removed, stat err = %v", bookDir, err)
+		}
+		if _, err := os.Stat(root); err != nil {
+			t.Fatalf("expected existing root %q to remain, err = %v", root, err)
+		}
+	})
+
+	t.Run("removeEmptyCreated continues past missing intermediate dirs", func(t *testing.T) {
+		root := t.TempDir()
+		first := filepath.Join(root, "a")
+		deepest := filepath.Join(first, "b", "c")
+		testassert.NoError(t, os.Mkdir(first, 0o755))
+
+		removeEmptyCreated(deepest, first)
+
+		if _, err := os.Stat(first); !os.IsNotExist(err) {
+			t.Fatalf("expected %q to be removed despite missing children, stat err = %v", first, err)
+		}
+	})
+}

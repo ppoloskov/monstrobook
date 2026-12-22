@@ -105,7 +105,7 @@ func clientHandlerFS(files fs.FS, routerBase string) http.Handler {
 func legacyVueFeedTarget(cleaned string) (string, bool) {
 	parts := strings.Split(cleaned, "/")
 	if len(parts) == 4 && parts[0] == "library" && parts[1] != "" && (parts[2] == "item" || parts[2] == "collection") && parts[3] != "" {
-		return "/" + parts[2] + "/" + parts[3], true
+		return "/" + parts[2] + "/" + url.PathEscape(parts[3]), true
 	}
 	return "", false
 }

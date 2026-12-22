@@ -84,6 +84,9 @@ func TestClientHandlerLegacyV3FeedLinks(t *testing.T) {
 		{"series untouched", withBase, http.MethodGet, "/audiobookshelf/library/lib-1/series/ser-1", http.StatusOK, ""},
 		{"vue item untouched", withBase, http.MethodGet, "/audiobookshelf/item/item-1", http.StatusOK, ""},
 		{"POST not redirected", direct, http.MethodPost, "/library/lib-1/item/item-1", http.StatusNotFound, ""},
+		{"encoded query and fragment in id", direct, http.MethodGet, "/library/lib-1/item/id%3Ffoo%23bar", http.StatusFound, "/item/id%3Ffoo%23bar"},
+		{"protocol-relative path no open redirect (direct)", direct, http.MethodGet, "//evil.com/library/lib-1/item/item-1", http.StatusOK, ""},
+		{"protocol-relative path no open redirect (withBase)", withBase, http.MethodGet, "//evil.com/library/lib-1/item/item-1", http.StatusNotFound, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
@@ -93,6 +96,8 @@ func TestClientHandlerLegacyV3FeedLinks(t *testing.T) {
 				if got := rec.Header().Get("Location"); got != tc.wantLoc {
 					t.Fatalf("Location = %q, want %q", got, tc.wantLoc)
 				}
+			} else if loc := rec.Header().Get("Location"); loc != "" {
+				t.Fatalf("unexpected Location = %q", loc)
 			}
 		})
 	}

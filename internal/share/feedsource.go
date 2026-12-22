@@ -190,12 +190,13 @@ func (h *Handler) aggregateSource(ctx context.Context, kind entityKind, id strin
 		Name        *string `db:"name"`
 		Description *string `db:"description"`
 		UpdatedAt   db.Time `db:"updatedAt"`
+		LibraryID   *string `db:"libraryId"`
 	}
-	headQuery, booksQuery := `SELECT name, description, updatedAt FROM collections WHERE id = ?`,
+	headQuery, booksQuery := `SELECT name, description, updatedAt, libraryId FROM collections WHERE id = ?`,
 		`SELECT li.id FROM collectionBooks cb JOIN books b ON b.id = cb.bookId JOIN libraryItems li ON li.mediaId = b.id AND li.mediaType = 'book'
 		WHERE cb.collectionId = ? ORDER BY cb."order"`
 	if kind == seriesFeed {
-		headQuery = `SELECT name, description, updatedAt FROM series WHERE id = ?`
+		headQuery = `SELECT name, description, updatedAt, libraryId FROM series WHERE id = ?`
 		booksQuery = `SELECT li.id FROM bookSeries bs JOIN books b ON b.id = bs.bookId JOIN libraryItems li ON li.mediaId = b.id AND li.mediaType = 'book'
 			WHERE bs.seriesId = ? ORDER BY CAST(bs.sequence AS FLOAT) ASC NULLS LAST, bs.rowid ASC`
 	}
@@ -215,7 +216,8 @@ func (h *Handler) aggregateSource(ctx context.Context, kind entityKind, id strin
 		return nil, fmt.Errorf("load %s books for feed: %w", kind, err)
 	}
 	src := &source{
-		title: db.Val(head.Name), description: db.Ptr(db.Val(head.Description)), podcastType: "serial",
+		libraryID: db.Val(head.LibraryID),
+		title:     db.Val(head.Name), description: db.Ptr(db.Val(head.Description)), podcastType: "serial",
 		updatedAt: head.UpdatedAt,
 	}
 	var withAudio []item.Item // books that have at least one included audio file
@@ -252,7 +254,9 @@ func (h *Handler) aggregateSource(ctx context.Context, kind entityKind, id strin
 		for _, it := range withAudio {
 			src.episodes = append(src.episodes, bookEpisodes(it, earliest, len(src.episodes))...)
 		}
-		src.libraryID = db.Val(withAudio[0].LibraryID)
+		if src.libraryID == "" {
+			src.libraryID = db.Val(withAudio[0].LibraryID)
+		}
 	}
 	src.siteURL = "/library/" + src.libraryID + "/collection/" + id
 	if kind == seriesFeed {

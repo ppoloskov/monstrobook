@@ -49,6 +49,14 @@ func (d *download) title() string {
 	return cmp.Or(strings.TrimSpace(d.episode.Title), "Episode")
 }
 
+func (d *download) access() item.Access {
+	return item.Access{
+		LibraryID: db.Val(d.libraryID),
+		Explicit:  d.podcastExplicit,
+		Tags:      slices.Clone(d.podcastTags),
+	}
+}
+
 // view is the download as clients see it (PodcastEpisodeDownload.toJSONForClient).
 func (d *download) view() item.EpisodeDownload {
 	title := d.title()
@@ -439,26 +447,19 @@ func (h *Handler) EpisodeDownloads(libraryItemID string) (queued []item.EpisodeD
 func (h *Handler) clear(itemID string) {
 	h.mu.Lock()
 	var access item.Access
-	found := false
-	for _, d := range h.queue {
-		if d.itemID == itemID {
-			access = item.Access{LibraryID: db.Val(d.libraryID), Explicit: d.podcastExplicit, Tags: slices.Clone(d.podcastTags)}
-			found = true
-			break
+	cleared := false
+	h.queue = slices.DeleteFunc(h.queue, func(d *download) bool {
+		if d.itemID != itemID {
+			return false
 		}
-	}
-	before := len(h.queue)
-	h.queue = slices.DeleteFunc(h.queue, func(d *download) bool { return d.itemID == itemID })
-	cleared := len(h.queue) != before
+		if !cleared {
+			access = d.access()
+			cleared = true
+		}
+		return true
+	})
 	h.mu.Unlock()
 	if !cleared {
-		return
-	}
-	if h.db != nil {
-		if it, err := h.load(h.ctx, itemID); err == nil {
-			access = it.Access()
-		}
-	} else if !found {
 		return
 	}
 	h.emit.ToAll("episode_download_queue_cleared", item.ScopeEvent(access, itemID))

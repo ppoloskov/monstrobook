@@ -589,4 +589,30 @@ func TestFeedSiteURLCollectionAndSeries(t *testing.T) {
 	if serXML.Code != 200 || !strings.Contains(serXML.Body.String(), "<link>http://abs.example"+wantSer+"</link>") {
 		t.Fatalf("series RSS = %d %s", serXML.Code, serXML.Body.String())
 	}
+
+	// Removing all audio from the collection/series must keep the library ID in siteURL on feed refresh.
+	later := db.FromMillis(time.Now().Add(time.Hour).UnixMilli())
+	e.exec(`UPDATE books SET audioFiles = '[]', updatedAt = ? WHERE id = ?`, later, bookMid)
+	e.exec(`UPDATE collections SET updatedAt = ? WHERE id = ?`, later, colID)
+	e.exec(`UPDATE series SET updatedAt = ? WHERE id = ?`, later, serID)
+
+	for _, tc := range []struct {
+		kind entityKind
+		id   string
+		slug string
+		want string
+	}{
+		{collectionFeed, colID, "col-slug", wantCol},
+		{seriesFeed, serID, "ser-slug", wantSer},
+	} {
+		src, err := e.h.aggregateSource(t.Context(), tc.kind, tc.id)
+		testassert.NoError(t, err)
+		if src.libraryID != libID || src.siteURL != tc.want {
+			t.Fatalf("%s without audio: libraryID=%q siteURL=%q, want %q %q", tc.kind, src.libraryID, src.siteURL, libID, tc.want)
+		}
+		xml := e.do("", "GET", "/feed/"+tc.slug, "", nil)
+		if xml.Code != 200 || !strings.Contains(xml.Body.String(), "<link>http://abs.example"+tc.want+"</link>") {
+			t.Fatalf("%s RSS without audio = %d %s", tc.kind, xml.Code, xml.Body.String())
+		}
+	}
 }

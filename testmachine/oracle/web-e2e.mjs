@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Real-browser E2E differential test driving the unchanged bundled Nuxt SPA
-// (client/dist) in headless Chromium against both pinned TS v2.37.2 and Go.
+// Real-browser E2E differential test driving the legacy bundled Nuxt Vue SPA
+// (client/dist, optional for v3.0.0+) in headless Chromium against both pinned TS v3.0.0 and Go.
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'

@@ -2,7 +2,7 @@
   "notes": [
     {
       "id": "login-rate-limit-per-ip",
-      "reason": "Upstream v2.39.0 keys failed local logins on one server-wide bucket, so 40 bad passwords from anywhere block every local login for the window. Go keeps the limit per client IP (httpx.ClientIP, which honours trusted proxies); only failed requests count.",
+      "reason": "Upstream v2.39.0+ keys failed local logins on one server-wide bucket, so 40 bad passwords from anywhere block every local login for the window. Go keeps the limit per client IP (httpx.ClientIP, which honours trusted proxies); only failed requests count.",
       "client_impact": "Repeated bad passwords from one address lock out that address only, not all users."
     },
     {
@@ -219,7 +219,7 @@
       "path_pattern": "listener:rss_feed_*",
       "ts_expect": "1 events",
       "go_expect": "0 events",
-      "reason": "v2.38.0 security hardening (30f2c8da) — Go scopes rss_feed_open and rss_feed_closed Socket.IO broadcasts to admins (ToAdmins) whereas pinned upstream v2.37.2 broadcasts them to all users",
+      "reason": "v2.38.0 security hardening (30f2c8da) — Go scopes rss_feed_open and rss_feed_closed Socket.IO broadcasts to admins (ToAdmins) whereas upstream v3.0.0 scopes them by library access (checkCanAccessLibrary)",
       "client_impact": "intentional security hardening — non-admin listeners do not receive admin RSS feed lifecycle events while admins still do"
     },
     {
@@ -229,7 +229,7 @@
       "path_pattern": "finisher:rss_feed_*",
       "ts_expect": "1 events",
       "go_expect": "0 events",
-      "reason": "v2.38.0 security hardening (30f2c8da) — Go scopes rss_feed_open and rss_feed_closed Socket.IO broadcasts to admins (ToAdmins) whereas pinned upstream v2.37.2 broadcasts them to all users",
+      "reason": "v2.38.0 security hardening (30f2c8da) — Go scopes rss_feed_open and rss_feed_closed Socket.IO broadcasts to admins (ToAdmins) whereas upstream v3.0.0 scopes them by library access (checkCanAccessLibrary)",
       "client_impact": "intentional security hardening — non-admin listeners do not receive admin RSS feed lifecycle events while admins still do"
     },
     {

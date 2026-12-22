@@ -16,7 +16,7 @@ import (
 
 // TestOracleSurfaceSocketCoverSearchAndToolsBatch exercises Socket.IO streaming
 // cover search (error, custom-provider results/completion, and cancellation)
-// plus batch metadata embedding across both TS v2.37.2 and Go.
+// plus batch metadata embedding across both TS v3.0.0 and Go.
 func TestOracleSurfaceSocketCoverSearchAndToolsBatch(t *testing.T) {
 	tw := StartTwin(t, Options{})
 	tsRoot, goRoot := tw.TS.Token(t, "root"), tw.Go.Token(t, "root")

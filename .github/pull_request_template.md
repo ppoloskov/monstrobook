@@ -30,4 +30,4 @@ Does it solve a problem that affects multiple users or is this an edge case for 
 
 ## Screenshots
 
-<!-- If your PR includes any changes to the web client, please include screenshots or a short video from before and after your changes. -->
+<!-- Monstrobook is backend-only, so PRs should not modify the upstream web client. If a change affects backend-served web UI behavior, include screenshots or a short video from before and after your changes. -->

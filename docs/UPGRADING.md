@@ -19,7 +19,7 @@ ls .oracle-upstream/server/migrations/ | sort -V | tail
 - **No migration newer than the pinned schema** (the usual case): the schema
   is unchanged. Do not touch [internal/db/schema.sql](../internal/db/schema.sql).
   Only the accepted version stamps change (step 3). This was the case for
-  v2.38.0 and v2.39.0, because the newest upstream migration is
+  v2.38.0, v2.39.0, and v3.0.0, because the newest upstream migration is
   `v2.35.0-add-last-refresh-token.js`.
 - **A new migration exists:** stop here and plan the schema work on its own.
   Monstrobook does not run upstream migrations. Update `schema.sql`, the
@@ -160,8 +160,10 @@ servers.
 ## 8. Release
 
 Commit on `master`. The master build publishes `:dev`, and only a `v*` tag
-through `release.yml` publishes `:latest` and binaries with the `NEW` web UI
-embedded.
+through `release.yml` publishes `:latest` and release binaries. Note that for
+v3.0.0+, release binaries (`-tags embedui`) and the default Docker image retain
+the lightweight static v2.39.0 Vue web UI, while `:v3` (`Dockerfile.v3`) pairs
+with the v3.0.0 Next.js React UI.
 
 ## Operators: upgrading an existing install
 

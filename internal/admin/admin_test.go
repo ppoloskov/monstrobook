@@ -371,6 +371,10 @@ func TestFilesystemAndPathExists(t *testing.T) {
 	if got := exists("Other"); got["exists"] != false {
 		t.Errorf("free folder: %v", got)
 	}
+	testassert.NoError(t, os.Symlink(filepath.Join(root, "missing-target"), filepath.Join(root, "broken-link")))
+	if got := exists("broken-link"); got["exists"] != true {
+		t.Errorf("broken symlink: %v", got)
+	}
 	if got := exists("../escape"); got["status"] != float64(400) {
 		t.Errorf("escape: %v", got)
 	}
@@ -543,7 +547,7 @@ func TestUploadRollsBackCreatedFolders(t *testing.T) {
 func TestSanitizeUploadName(t *testing.T) {
 	long := strings.Repeat("é", 300) + ".mp3"
 	for in, want := range map[string]string{
-		"a:b?.mp3": "a - b.mp3", "..": "", "CON.txt": "", "x  y. ": "x y", "a/b\\c": "abc", long: strings.Repeat("é", 251) + ".mp3",
+		"a:b?.mp3": "a - b.mp3", "..": "", "CON.txt": "", "CON ": "", "nul. ": "", "x  y. ": "x y", "a/b\\c": "abc", long: strings.Repeat("é", 251) + ".mp3",
 	} {
 		if got := sanitizeUploadName(in); got != want {
 			t.Errorf("%q: got %q, want %q", in, got, want)

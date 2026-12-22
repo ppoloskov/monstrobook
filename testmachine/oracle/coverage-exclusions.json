@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "Explicit TS v2.37.2 server/ V8 coverage exclusions for the Twin-Server Differential Oracle",
+  "description": "Explicit TS v3.0.0 server/ V8 coverage exclusions for the Twin-Server Differential Oracle",
   "excluded_buckets": [
     {
       "bucket": "vendored",
@@ -11,7 +11,7 @@
     },
     {
       "bucket": "migrations",
-      "reason": "Approved exclusion (VERIFICATION.md): older-schema and legacy JSON-to-SQLite migrations",
+      "reason": "Approved exclusion (TESTING.md): older-schema and legacy JSON-to-SQLite migrations",
       "prefixes": [
         "server/migrations/",
         "server/utils/migrations/"
@@ -19,7 +19,7 @@
     },
     {
       "bucket": "ebook_internals",
-      "reason": "Approved exclusion (VERIFICATION.md): ebook/comic archive and metadata parser internals",
+      "reason": "Approved exclusion (TESTING.md): ebook/comic archive and metadata parser internals",
       "exact": [
         "server/utils/parsers/parseEbookMetadata.js",
         "server/utils/parsers/parseEpubMetadata.js",

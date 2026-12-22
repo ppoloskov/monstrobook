@@ -365,7 +365,7 @@ func removeEmptyCreated(deepest, first string) {
 		if rel, err := filepath.Rel(first, d); err != nil || !filepath.IsLocal(rel) {
 			return
 		}
-		if err := os.Remove(d); err != nil { // fails on a folder that is not empty
+		if err := os.Remove(d); err != nil && !errors.Is(err, fs.ErrNotExist) { // fails on a folder that is not empty
 			return
 		}
 		if d == first {
@@ -390,20 +390,19 @@ func reserveUploadFile(target string) error {
 	return f.Close()
 }
 
-// rollbackUpload removes what a failed upload wrote: the folder it created
-// with its empty created parents, or else only the files it created.
+// rollbackUpload removes what a failed upload wrote: the files it created, and
+// if it created dir, dir and its empty created parents up to firstCreated.
 func rollbackUpload(dir, firstCreated string, createdDir bool, createdFiles []string) {
-	if createdDir {
-		if err := os.RemoveAll(dir); err != nil {
-			slog.Error("failed to remove partial upload", "dir", dir, "error", err)
-		}
-		removeEmptyCreated(filepath.Dir(dir), firstCreated)
-		return
-	}
 	for _, f := range createdFiles {
 		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			slog.Error("failed to remove partial upload file", "path", f, "error", err)
 		}
+	}
+	if createdDir {
+		if firstCreated == "" {
+			firstCreated = dir
+		}
+		removeEmptyCreated(dir, firstCreated)
 	}
 }
 
@@ -468,10 +467,11 @@ var (
 func sanitizeUploadName(name string) string {
 	name = strings.Replace(name, ":", " - ", 1)
 	name = illegalUploadChars.ReplaceAllString(name, "")
-	if strings.Trim(name, ".") == "" || reservedUploadName.MatchString(name) {
+	name = strings.TrimRight(name, ". ")
+	if name == "" || reservedUploadName.MatchString(name) {
 		return ""
 	}
-	name = spaceRun.ReplaceAllString(strings.TrimRight(name, ". "), " ")
+	name = spaceRun.ReplaceAllString(name, " ")
 	if utf16Len(name) > 255 {
 		ext := filepath.Ext(name)
 		if utf16Len(ext) >= 255 {

@@ -55,7 +55,7 @@ oracle-routes:
 client-audit:
 	$(ORACLE_NODE_CMD) testmachine/oracle/client-audit.mjs
 
-# Playwright E2E driving the unchanged bundled Nuxt SPA against TS and Go.
+# Playwright E2E driving the legacy Nuxt Vue UI (client/dist) against TS and Go (optional for v3.0.0+).
 web-e2e:
 	$(ORACLE_NODE_CMD) testmachine/oracle/web-e2e.mjs
 

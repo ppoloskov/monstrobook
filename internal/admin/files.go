@@ -75,7 +75,7 @@ func (h *Handler) pathExists(w http.ResponseWriter, r *http.Request) error {
 		Exists           bool    `json:"exists"`
 		LibraryItemTitle *string `json:"libraryItemTitle,omitempty"`
 	}
-	if _, err := os.Stat(target); err == nil {
+	if _, err := os.Lstat(target); err == nil {
 		return httpx.JSON(w, r, reply{Exists: true})
 	}
 	// Same rule as the upload: a library item one or two folders above.

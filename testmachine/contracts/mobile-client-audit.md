@@ -1,5 +1,13 @@
 # Mobile client compatibility audit
 
+> **Historical note:** The Go package paths and test names in the `2026-11-04`
+> audit table below (`internal/userapi`, `internal/identity`,
+> `internal/httputil`, `internal/catalog`, `internal/contracttest`) predate the
+> package rewrite (see [ARCHITECTURE.md](../../ARCHITECTURE.md) for current
+> packages: `user`, `auth`, `httpx`, `item`, `browse`, `playback`).
+> `MaxPayloadBytes` enforcement in `internal/realtime` and ETag/304 conditional
+> GET support have since been implemented.
+
 2026-11-04. **Partial, commit-pinned source audit; MC-A remains open.**
 Selected API/socket/cache files were read through the GitHub read-only
 connector after public clone failed DNS. No client/device or protocol test
@@ -27,7 +35,7 @@ Each row uses the client's platform/repo/SHA above. “Confirmed” means source
 usage, **not** compatible runtime behavior. DTO/constants/comments are labeled
 as inferred evidence. Status for every Go/client interaction is **not tested**;
 MC-A must expand these selected operations into a complete relevant census.
-The author-maintained [evidence input](mobile-client-evidence.json) is separate
+The author-maintained `mobile-client-evidence.json` is separate
 from generated `client-usage.json`; MC-B will add validation/merging to the
 existing generator. No generated JSON was hand-edited.
 
@@ -105,5 +113,5 @@ AVPlayer/URLSession can issue requests elsewhere.
   and named test existence do not prove mobile behavior. Device O4 stays open.
 
 These are concrete deferred research scopes, not unsupported features. The
-[gap/test plan](mobile-compat-gaps.md) and [route decisions](mobile-route-decisions.md)
+[gap/test plan](mobile-compat-gaps.md) and `mobile-route-decisions.md`
 protect the known requirements while investigation continues.

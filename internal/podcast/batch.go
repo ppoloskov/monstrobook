@@ -81,10 +81,10 @@ func checkRefs(refs []episodeRef) error {
 }
 
 // resolve loads the podcast items the pairs name and returns the episodes
-// found, in request order, with the number of podcast items found.
-func (h *Handler) resolve(ctx context.Context, user *auth.Principal, refs []episodeRef) ([]resolvedEpisode, int, error) {
+// found, in request order.
+func (h *Handler) resolve(ctx context.Context, user *auth.Principal, refs []episodeRef) ([]resolvedEpisode, error) {
 	if err := checkRefs(refs); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	items := map[string]*item.Item{}
 	for _, ref := range refs {
@@ -97,22 +97,16 @@ func (h *Handler) resolve(ctx context.Context, user *auth.Principal, refs []epis
 			items[ref.LibraryItemID] = nil
 			continue
 		case err != nil:
-			return nil, 0, err
+			return nil, err
 		}
 		if it.Podcast == nil {
 			items[ref.LibraryItemID] = nil
 			continue
 		}
 		if a := it.Access(); !user.CanAccessItem(a.LibraryID, a.Explicit, a.Tags) {
-			return nil, 0, errBatchForbidden
+			return nil, errBatchForbidden
 		}
 		items[ref.LibraryItemID] = it
-	}
-	podcasts := 0
-	for _, it := range items {
-		if it != nil {
-			podcasts++
-		}
 	}
 	var out []resolvedEpisode
 	for i, ref := range refs {
@@ -124,7 +118,7 @@ func (h *Handler) resolve(ctx context.Context, user *auth.Principal, refs []epis
 			out = append(out, resolvedEpisode{it, ep, i})
 		}
 	}
-	return out, podcasts, nil
+	return out, nil
 }
 
 // batchUser is the authenticated caller; nil answers 401.
@@ -140,10 +134,21 @@ type episodesBody struct {
 	Episodes []episodeRef `json:"episodes"`
 }
 
+func batchDecodeErr(err error) error {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return httpx.Error(http.StatusRequestEntityTooLarge, "Request body too large")
+	}
+	if err.Error() == "Request body too large" {
+		return err
+	}
+	return errInvalidBatch
+}
+
 func decodeEpisodes(w http.ResponseWriter, r *http.Request) ([]episodeRef, error) {
 	body, err := httpx.Decode[episodesBody](w, r)
 	if err != nil {
-		return nil, errInvalidBatch
+		return nil, batchDecodeErr(err)
 	}
 	return body.Episodes, nil
 }
@@ -158,7 +163,7 @@ func (h *Handler) batchGet(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	found, _, err := h.resolve(r.Context(), user, refs)
+	found, err := h.resolve(r.Context(), user, refs)
 	if err != nil {
 		return batchFailure(err, "Failed to get episodes")
 	}
@@ -186,7 +191,7 @@ func (h *Handler) batchUpdate(w http.ResponseWriter, r *http.Request) error {
 	}
 	entries, err := httpx.DecodeLimit[[]episodeUpdate](w, r, 8<<20)
 	if err != nil {
-		return errInvalidBatch
+		return batchDecodeErr(err)
 	}
 	refs := make([]episodeRef, len(entries))
 	for i, e := range entries {
@@ -196,7 +201,7 @@ func (h *Handler) batchUpdate(w http.ResponseWriter, r *http.Request) error {
 		refs[i] = e.episodeRef
 	}
 	ctx := r.Context()
-	found, _, err := h.resolve(ctx, user, refs)
+	found, err := h.resolve(ctx, user, refs)
 	if err != nil {
 		return batchFailure(err, "Failed to update episodes")
 	}
@@ -263,7 +268,7 @@ func (h *Handler) batchDelete(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	ctx := r.Context()
-	found, _, err := h.resolve(ctx, user, refs)
+	found, err := h.resolve(ctx, user, refs)
 	if err != nil {
 		return batchFailure(err, "Failed to delete episodes")
 	}
@@ -318,23 +323,50 @@ func (h *Handler) batchDownload(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	found, podcasts, err := h.resolve(r.Context(), user, refs)
+	found, err := h.resolve(r.Context(), user, refs)
 	if err != nil {
 		return batchFailure(err, "Download failed")
 	}
-	type entry struct{ path, name string }
-	var entries []entry
-	used := map[string]bool{}
+	type downloadable struct {
+		item     *item.Item
+		path     string
+		baseName string
+	}
+	var downloadables []downloadable
+	podcastIDs := map[string]bool{}
 	for _, f := range found {
 		file := f.episode.AudioFile.V
 		if file.Metadata.Path == "" {
 			continue
 		}
-		name := cmp.Or(file.Metadata.Filename, filepath.Base(file.Metadata.Path))
-		if podcasts > 1 {
-			name = filepath.Base(db.Val(f.item.Path)) + "/" + name
+		baseName := filepath.Base(cmp.Or(file.Metadata.Filename, file.Metadata.Path))
+		if baseName == "." || baseName == ".." || baseName == string(os.PathSeparator) {
+			baseName = filepath.Base(file.Metadata.Path)
+			if baseName == "." || baseName == ".." || baseName == string(os.PathSeparator) {
+				continue
+			}
 		}
-		entries = append(entries, entry{file.Metadata.Path, uniqueZipName(used, name)})
+		podcastIDs[f.item.ID] = true
+		downloadables = append(downloadables, downloadable{
+			item:     f.item,
+			path:     file.Metadata.Path,
+			baseName: baseName,
+		})
+	}
+	multiPodcast := len(podcastIDs) > 1
+	type entry struct{ path, name string }
+	entries := make([]entry, 0, len(downloadables))
+	used := map[string]bool{}
+	for _, d := range downloadables {
+		name := d.baseName
+		if multiPodcast {
+			dirName := filepath.Base(db.Val(d.item.Path))
+			if dirName == "" || dirName == "." || dirName == ".." || dirName == string(os.PathSeparator) {
+				dirName = d.item.ID
+			}
+			name = dirName + "/" + name
+		}
+		entries = append(entries, entry{d.path, uniqueZipName(used, name)})
 	}
 	if len(entries) == 0 {
 		slog.Warn("no downloadable episode files found", "user", db.Val(user.Username))
@@ -364,9 +396,10 @@ func (h *Handler) batchDownload(w http.ResponseWriter, r *http.Request) error {
 	archive := zip.NewWriter(w)
 	for _, e := range entries {
 		if err := addFileToZip(archive, e.path, e.name); err != nil {
-			// The status is sent; log and end the archive.
+			// The status is sent; abort the response stream so the client does not
+			// receive a silently truncated zip with a valid central directory.
 			slog.Error("episode zip download", "path", e.path, "error", err)
-			break
+			panic(http.ErrAbortHandler)
 		}
 	}
 	_ = archive.Close() // a client that went away is not a server error

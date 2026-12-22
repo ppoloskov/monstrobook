@@ -71,17 +71,25 @@ func (h *Handler) cover(w http.ResponseWriter, r *http.Request) error {
 		return httpx.NotFound()
 	}
 	if r.URL.Query().Get("raw") != "" {
-		if info, err := os.Stat(path); err != nil || info.IsDir() {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
 			return httpx.NotFound()
 		}
-		if ext := coverExt(path); !isSupportedCoverExt(ext) {
+		info, err := os.Stat(resolved)
+		if err != nil || !info.Mode().IsRegular() {
+			return httpx.NotFound()
+		}
+		if !h.inLibrary(ctx, resolved, ref.LibraryID) && !(h.deps.ItemMetadataDir != "" && within(resolved, []string{h.deps.ItemMetadataDir})) {
+			return httpx.NotFound()
+		}
+		if ext := coverExt(resolved); !isSupportedCoverExt(ext) {
 			slog.Warn("raw cover has unsupported extension", "item", ref.ID, "ext", ext)
 			return httpx.BadRequest("")
 		}
 		if w.Header().Get("Cache-Control") == "" {
 			w.Header().Set("Cache-Control", "public, max-age=0")
 		}
-		return httpx.ServeFile(w, r, path)
+		return httpx.ServeFile(w, r, resolved)
 	}
 	return h.resizedCover(w, r, ref.ID, path)
 }

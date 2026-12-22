@@ -124,7 +124,7 @@ func writeFileMkdir(t *testing.T, path string, data []byte) {
 
 // TestOracleComplexScannerLifecycle verifies media file discovery, metadata.json
 // sidecar parsing, item rescan status transitions, podcast scanning, and full
-// 26-table SQLite parity between TS v2.37.2 and Go.
+// 26-table SQLite parity between TS v3.0.0 and Go.
 func TestOracleComplexScannerLifecycle(t *testing.T) {
 	mp3Bytes := generateSineMP3(t, filepath.Join(t.TempDir(), "Oracle Scanned Book.mp3"), "Oracle Scanned Book", "Oracle Scan Author")
 	tw := StartTwin(t, Options{})

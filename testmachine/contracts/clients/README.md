@@ -7,6 +7,6 @@ download/range, caching and version-branch sections, each item marked
 CONFIRMED / INFERRED / NOT FOUND.
 
 This is input for the census task MC-A in `../mobile-client-audit.md`, not a
-second audit. `tools/clientaudit/build.py` turns it into SHA-pinned
-client x operation rows matched to upstream routes and Go handlers (prints
-Markdown to stdout; edits nothing).
+second audit. `testmachine/oracle/client-audit.mjs` (invoked via
+`make client-audit`) summarizes these SHA-pinned client operations against
+`routes.json`, `flows/*.json`, and `complex*.go`.

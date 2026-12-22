@@ -1,6 +1,6 @@
 # Twin-Server Differential Oracle
 
-Differential verification harness comparing pinned TypeScript **v2.37.2** and **Go** side-by-side in real time across HTTP, SQLite, Socket.IO, filesystem, outbound stubs, and bidirectional rollback.
+Differential verification harness comparing pinned TypeScript **v3.0.0** and **Go** side-by-side in real time across HTTP, SQLite, Socket.IO, filesystem, outbound stubs, and bidirectional rollback.
 
 ## Architecture
 
@@ -12,7 +12,7 @@ Differential verification harness comparing pinned TypeScript **v2.37.2** and **
                  +---------------------+---------------------+
                  v                                           v
    +---------------------------+               +---------------------------+
-   |   TS v2.37.2 (Node 22)    |               |    Go (monstrobook)       |
+   |   TS v3.0.0 (Node 22)     |               |    Go (monstrobook)       |
    |   NODE_V8_COVERAGE=v8/    |               |    GOCOVERDIR=gocover/    |
    +------+------+------+------+               +------+------+------+------+
           |      |      |                             |      |      |
@@ -54,9 +54,9 @@ From the repository root (unit self-tests without booting twin servers, or full 
 go test -race ./testmachine/oracle
 ```
 
-Pinned upstream TypeScript v2.37.2 is fetched on demand into `.oracle-upstream/` (or `$ORACLE_UPSTREAM_DIR`) by `testmachine/oracle/fetch-upstream.mjs` using `testmachine/oracle/upstream.json`. `run-oracle.mjs` invokes `fetch-upstream.mjs` automatically if `.oracle-upstream/index.js` is missing. Set `ORACLE_OPENAPI_OUT` (e.g. `ORACLE_OPENAPI_OUT=docs/openapi.json`) to emit an OpenAPI 3.0.3 spec merged from live TS traffic across all routes in `routes.json`.
+Pinned upstream TypeScript v3.0.0 is fetched on demand into `.oracle-upstream/` (or `$ORACLE_UPSTREAM_DIR`) by `testmachine/oracle/fetch-upstream.mjs` using `testmachine/oracle/upstream.json` (which also fetches `client-react` for v3.0.0+ via `npm run fetch-client`). `run-oracle.mjs` invokes `fetch-upstream.mjs` automatically if `.oracle-upstream/index.js` is missing. Set `ORACLE_OPENAPI_OUT` (e.g. `ORACLE_OPENAPI_OUT=docs/openapi.json`) to emit an OpenAPI 3.0.3 spec merged from live TS traffic across all routes in `routes.json`.
 
-Each `make oracle` run writes `oracle-test.log`, `go-parity-backlog.md`, `ts-v8-coverage.json`, `surface-hits.json`, and raw V8/Go coverage profiles to `/tmp/abs-oracle-run-*` and prints a unified `=== ORACLE SCORECARD ===`. If `client-audit.mjs` exists in this directory, it is invoked automatically for `$axios` / Socket.IO client coverage.
+Each `make oracle` run writes `oracle-test.log`, `go-parity-backlog.md`, `ts-v8-coverage.json`, `surface-hits.json`, and raw V8/Go coverage profiles to `/tmp/abs-oracle-run-*` and prints a unified `=== ORACLE SCORECARD ===`. If `client-audit.mjs` exists in this directory, it is invoked automatically for mobile client coverage (skipping the removed Nuxt Vue `client/` scan on v3.0.0+).
 
 ### CLI Flags & Surface Artifacts
 
@@ -98,7 +98,7 @@ Any `*.json` file placed in `flows/` is automatically discovered by `TestOracleF
 
 ## Recording a Mobile Session (`cmd/abs-record`)
 
-Capture real iOS/Android Audiobookshelf client traffic against pinned TS v2.37.2 as a sanitized, replayable `Flow` JSON cassette:
+Capture real iOS/Android Audiobookshelf client traffic against pinned TS v3.0.0 as a sanitized, replayable `Flow` JSON cassette:
 
 ```sh
 go run ./testmachine/oracle/cmd/abs-record \
@@ -117,10 +117,10 @@ Point the mobile app at `-listen`, exercise the workflows, and press `Ctrl+C`. P
 
 ## Upgrading to a Newer TS Upstream Release
 
-Follow this 5-step mechanical runbook whenever advancing the pinned TypeScript upstream release:
+See [docs/UPGRADING.md](../../docs/UPGRADING.md) for the full release-bump runbook (schema check, version stamps, Docker/UI pins, changelog, and verification). In short, from the oracle side:
 
-1. **Bump the TS commit & `sourcePin`**: Update `testmachine/oracle/upstream.json` and set `sourcePin` in `testmachine/oracle/fixture.go` to the new commit hash, then run `node testmachine/oracle/fetch-upstream.mjs`.
-2. **Rebuild the seed fixture**: Regenerate the pinned TS seed fixture under `testmachine/testdata/install` so `fixture.json`'s `upstreamCommit` matches `sourcePin`.
-3. **Diff `routes.json` and `sockets.json`**: Run `node testmachine/oracle/gen_routes.mjs` standalone and inspect `git diff` on `routes.json` and `sockets.json` to see added, removed, or changed HTTP routes and Socket.IO events.
-4. **Run `make oracle` for the parity backlog**: Run `make oracle` to automatically generate the updated `go-parity-backlog.md`, `surface-hits.json` (with `unhit_happy_routes`), and the top uncovered V8 file list.
-5. **Add JSON steps only for new features**: Add declarative `flows/*.json` steps (and update Go handlers or `divergences.json` as needed) only for newly introduced or modified upstream features.
+1. **Pin & fetch the new TS commit**: Update `testmachine/oracle/upstream.json` and run `make upstream` (which runs `testmachine/oracle/fetch-upstream.mjs`).
+2. **Bump Go version & fixture stamps**: Update `internal/version/version.go`, `internal/db/open.go`, `internal/db/open_test.go`, `testmachine/oracle/fixture.go` (including `migrationsMeta` and `server-settings.version` in the fixture; `sourcePin` tracks the seed fixture commit under `testmachine/testdata/install`), and `testmachine/oracle/openapi.go`.
+3. **Diff `routes.json` and `sockets.json`**: Run `make oracle-routes` (`testmachine/oracle/gen_routes.mjs`) and inspect `git diff` on `routes.json` and `sockets.json` to see added, removed, or changed HTTP routes and Socket.IO events.
+4. **Run `make verify` for the parity backlog**: Run `make verify` (or `make oracle`) to generate `go-parity-backlog.md`, `surface-hits.json` (with `unhit_happy_routes`), and the top uncovered V8 file list.
+5. **Add JSON steps for new features**: Add declarative `flows/*.json` steps (and update Go handlers or `divergences.json` as needed) for newly introduced or modified upstream features.

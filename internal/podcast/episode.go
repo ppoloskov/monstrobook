@@ -425,7 +425,7 @@ func (s *enclosureSize) UnmarshalJSON(data []byte) error {
 	default:
 		return nil
 	}
-	if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+	if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n >= float64(1<<63) {
 		return nil
 	}
 	s.V = db.Ptr(int64(n))

@@ -51,11 +51,11 @@ The local runtime is Apple's `container`, version 1.6.1. Native ARM64 Linux is
 available, while AMD64 execution on this host is emulated. The user has yet to
 provide a representative config/media fixture or native AMD64 host.
 
-Docker builds can report `0.1.0` even at release `v1.0.0`, because the Dockerfile
-omits the release-version linker override. Use the build SHA and image digest
-to identify the external reproduction. The tuned database has one writer and
-up to four readers with an aggregate configured 192 MiB page cache capacity.
-The architecture document's older single-connection description is stale.
+Release tag builds pass `VERSION` via `release.yml` (dev/master builds default
+to `0.1.0` unless overridden). Use the build SHA and image digest to identify
+the external reproduction. After `18aa67c4`, the tuned database uses a 4 MiB
+writer cache (`cache_size(-4096)`) and up to four 2 MiB readers
+(`cache_size(-2048)`), for a 12 MiB aggregate configured page cache ceiling.
 
 Initial Go cache access failed under sandbox permissions. Approved Nix shell
 commands subsequently ran. Nix requires `--extra-experimental-features
@@ -67,9 +67,10 @@ Those errors were corrected. Verification results are recorded in the task
 ledger. Logs and binary profiles from this session are temporary under
 `/tmp/monstro-*`, with numerical findings preserved in docs/MEMORY.md.
 
-The cached `.oracle-upstream` now matches the v2.39.0 pin (`59fedc7e`); the
-full `make verify` passed against it on 2026-12-16 with zero unexpected
-findings.
+The cached `.oracle-upstream` now matches the v3.0.0 pin (`b92e7516`); the
+full `make verify` (Twin-Server Differential Oracle against TS v3.0.0) has been
+updated for v3.0.0 compatibility alongside the `v3.0.0` release notes in
+[docs/CHANGES.md](docs/CHANGES.md).
 
 Next obtain the representative fixture and native AMD64 host. Capture the full
 production workloads using the new diagnostics, establish allocation versus

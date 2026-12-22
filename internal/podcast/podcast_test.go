@@ -1543,3 +1543,71 @@ func TestDownloadEventsAndTasksCarryItemScope(t *testing.T) {
 	close(ga)
 	r.idle(t)
 }
+
+func TestEnclosureSizeRejectsOverflow(t *testing.T) {
+	for _, raw := range []string{`1e20`, `"9223372036854775808"`, `-1`, `null`} {
+		var sz enclosureSize
+		if err := json.Unmarshal([]byte(raw), &sz); err != nil {
+			t.Fatalf("Unmarshal(%s): %v", raw, err)
+		}
+		if sz.V != nil {
+			t.Fatalf("Unmarshal(%s) = %d, want nil", raw, *sz.V)
+		}
+	}
+
+	r := newRig(t)
+	path := "/api/podcasts/" + testItem + "/episode/" + testEpisode
+	for _, lengthJSON := range []string{`1e20`, `"9223372036854775808"`} {
+		// Seed a valid size first so setting an overflowing length transitions to NULL.
+		testassert.RequireStatus(t, r.serve(t, "trial-root", "PATCH", path, `{"enclosure":{"url":"http://x/e.mp3","length":42}}`), 200, "seed length")
+		testassert.RequireStatus(t, r.serve(t, "trial-root", "PATCH", path, `{"enclosure":{"url":"http://x/e.mp3","length":`+lengthJSON+`}}`), 200, "overflow length "+lengthJSON)
+		var stored *int64
+		testassert.NoError(t, r.d.Get(context.Background(), &stored, `SELECT enclosureSize FROM podcastEpisodes WHERE id=?`, testEpisode))
+		if stored != nil {
+			t.Fatalf("enclosureSize for %s = %d, want nil", lengthJSON, *stored)
+		}
+	}
+}
+
+func TestClearDropsQueuedUsingDownloadAccess(t *testing.T) {
+	var emitted []event
+	h := &Handler{
+		emit: func(_, name string, payload any) {
+			emitted = append(emitted, event{name, payload})
+		},
+		queue: []*download{
+			{
+				id:              "d1",
+				itemID:          testItem,
+				libraryID:       db.Ptr(testLib),
+				podcastExplicit: true,
+				podcastTags:     []string{"mystery"},
+			},
+			{
+				id:        "d2",
+				itemID:    "other-item",
+				libraryID: db.Ptr(testLib),
+			},
+		},
+	}
+
+	h.clear("missing-item")
+	if len(emitted) != 0 {
+		t.Fatalf("unexpected event when nothing cleared: %+v", emitted)
+	}
+
+	h.clear(testItem)
+	if len(emitted) != 1 || emitted[0].event != "episode_download_queue_cleared" {
+		t.Fatalf("emitted = %+v, want one episode_download_queue_cleared", emitted)
+	}
+	scoped, ok := emitted[0].payload.(item.ScopedEvent)
+	if !ok || scoped.EventPayload() != testItem {
+		t.Fatalf("cleared payload = %#v", emitted[0].payload)
+	}
+	if a := scoped.Access(); a.LibraryID != testLib || !a.Explicit || !slices.Equal(a.Tags, []string{"mystery"}) {
+		t.Fatalf("cleared Access() = %+v", a)
+	}
+	if len(h.queue) != 1 || h.queue[0].id != "d2" {
+		t.Fatalf("remaining queue = %+v, want only d2", h.queue)
+	}
+}

@@ -159,6 +159,11 @@ func TestCoverRawIsPublicAndCached(t *testing.T) {
 		r.exec(`UPDATE books SET coverPath=? WHERE id='b1'`, p)
 		testassert.RequireStatus(t, r.do(nil, "GET", "/api/items/"+i1+"/cover?raw=1", ""), 400, "non-image raw cover %s", name)
 	}
+	// A symlink with an image extension pointing to a non-image inside the library must be rejected.
+	symCover := filepath.Join(dir, "symlink-cover.jpg")
+	testassert.NoError(t, os.Symlink(filepath.Join(dir, "notes.txt"), symCover))
+	r.exec(`UPDATE books SET coverPath=? WHERE id='b1'`, symCover)
+	testassert.RequireStatus(t, r.do(nil, "GET", "/api/items/"+i1+"/cover?raw=1", ""), 400, "symlink cover.jpg -> notes.txt")
 	r.exec(`UPDATE books SET coverPath=? WHERE id='b1'`, filepath.Join(dir, "missing.txt"))
 	testassert.RequireStatus(t, r.do(nil, "GET", "/api/items/"+i1+"/cover?raw=1", ""), 404, "missing non-image raw cover")
 	r.exec(`UPDATE books SET coverPath='/etc/hosts' WHERE id='b1'`)

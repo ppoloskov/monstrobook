@@ -39,9 +39,9 @@ env:
   CGO_ENABLED: '0'
 
 jobs:
-  # Runs Go unit/lint/cross-builds plus the live Twin-Server Differential Oracle
-  # (pinned TS v3.0.0 vs Go across HTTP, 26 SQLite tables, Socket.IO, FS,
-  # stubs, and bidirectional TS<->Go rollback).
+  # Runs Go unit/lint/cross-builds and oracle unit tests via go-backend.yml
+  # (run_oracle defaults to false here; the live Twin-Server Differential
+  # Oracle runs on release.yml and go-backend.yml workflow_dispatch).
   verify:
     name: Unified replacement verification
     uses: ./.github/workflows/go-backend.yml
