@@ -548,11 +548,14 @@ func (h *Handler) removeEpisode(w http.ResponseWriter, r *http.Request, it *item
 	return httpx.JSON(w, r, updated.Full())
 }
 
-// removeEpisodeFile deletes the audio file of an episode at its stored path
-// (PodcastController.js removeEpisodeAudioFiles).
+// removeEpisodeFile deletes the audio file of an episode when it lives inside
+// the podcast's directory (defense-in-depth over PodcastController.js).
 func (h *Handler) removeEpisodeFile(it *item.Item, ep item.Episode) {
 	file := ep.AudioFile.V.Metadata.Path
-	if file == "" {
+	if file == "" || !pathInDir(file, db.Val(it.Path)) {
+		if file != "" {
+			slog.Warn("podcast: refusing to hard delete episode file outside item directory", "path", file, "itemDir", db.Val(it.Path))
+		}
 		return
 	}
 	unignore := h.ignoreWatch(db.Val(it.Path))

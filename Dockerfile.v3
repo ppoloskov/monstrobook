@@ -52,17 +52,54 @@ RUN chmod -R a+rwX /app/client-react/.next
 
 COPY --from=build-server /out/monstrobook /app/monstrobook
 
+RUN cat <<'EOF' > /app/next-server.js
+const http = require('http')
+const path = require('path')
+
+const dir = process.env.REACT_CLIENT_PATH || '/app/client-react'
+process.chdir(dir)
+
+const next = require(path.join(dir, 'node_modules', 'next'))
+const app = next({ dev: false, dir: '.' })
+const handle = app.getRequestHandler()
+const nextPort = Number(process.env.NEXT_PORT || 3000)
+
+app.prepare().then(() => {
+  const server = http.createServer((req, res) => handle(req, res))
+  server.listen(nextPort, '127.0.0.1', () => {
+    console.log(`[next-server] listening on http://127.0.0.1:${nextPort} (backend PORT=${process.env.PORT || 80}, ROUTER_BASE_PATH=${process.env.ROUTER_BASE_PATH || ''})`)
+  })
+  const shutdown = () => server.close(() => process.exit(0))
+  process.on('SIGTERM', shutdown)
+  process.on('SIGINT', shutdown)
+}).catch((err) => {
+  console.error('[next-server] failed to start:', err)
+  process.exit(1)
+})
+EOF
+
 RUN cat <<'EOF' > /app/entrypoint-v3.sh
 #!/bin/sh
 set -eu
 
 NEXT_PORT="${NEXT_PORT:-3000}"
+export NEXT_PORT
 export REACT_CLIENT_PATH="/app/client-react"
 export ABS_GO_CLIENT_PROXY_URL="http://127.0.0.1:${NEXT_PORT}"
+# Keep Go and Next.js on the same base path by default (/audiobookshelf), while
+# still honouring an explicit empty ROUTER_BASE_PATH="" for root mounting.
+export ROUTER_BASE_PATH="${ROUTER_BASE_PATH-/audiobookshelf}"
+
+# Next.js Server Components and /internal-api/* routes dial http://${HOST}:${PORT}
+# to reach Monstrobook. Keep PORT pointing at Monstrobook (not NEXT_PORT) and
+# ensure HOST is a routable loopback address for Next.js.
+NEXT_BACKEND_HOST="${HOST:-127.0.0.1}"
+case "$NEXT_BACKEND_HOST" in
+  ""|0.0.0.0|::) NEXT_BACKEND_HOST="127.0.0.1" ;;
+esac
 
 (
-  cd /app/client-react
-  exec env PORT="${NEXT_PORT}" HOSTNAME="127.0.0.1" ./node_modules/.bin/next start
+  exec env HOST="${NEXT_BACKEND_HOST}" node /app/next-server.js
 ) &
 NEXT_PID=$!
 

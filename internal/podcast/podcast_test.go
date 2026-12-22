@@ -788,10 +788,10 @@ func TestStalledEpisodeDownloadTimesOutAndQueueContinues(t *testing.T) {
 	}
 }
 
-func TestHardDeleteRemovesStoredPath(t *testing.T) {
+func TestHardDeleteRejectsPathsOutsideItemDir(t *testing.T) {
 	r := newRig(t)
 	outside := filepath.Join(t.TempDir(), "outside.mp3")
-	testassert.NoError(t, os.WriteFile(outside, []byte("delete-me"), 0o600))
+	testassert.NoError(t, os.WriteFile(outside, []byte("keep-me"), 0o600))
 	inside := filepath.Join(r.root, "inside.mp3")
 	testassert.NoError(t, os.WriteFile(inside, []byte("delete-me"), 0o600))
 
@@ -804,13 +804,13 @@ func TestHardDeleteRemovesStoredPath(t *testing.T) {
 		r.sql(t, `UPDATE podcastEpisodes SET audioFile=? WHERE id=?`, string(encoded), epID)
 	}
 
-	// Like upstream, the stored path is removed wherever it points.
+	// Tampered DB path outside item dir must not be removed.
 	setAudioPath(testEpisode, outside)
 	testassert.RequireStatus(t,
 		r.serve(t, "trial-root", "DELETE", "/api/podcasts/"+testItem+"/episode/"+testEpisode+"?hard=1", ""),
 		200, "delete outside")
-	if _, err := os.Stat(outside); !os.IsNotExist(err) {
-		t.Fatalf("file at stored path survived hard delete: %v", err)
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("file outside item dir was removed: %v", err)
 	}
 
 	// Second episode inside item dir must be removed on ?hard=1.

@@ -121,8 +121,15 @@ jobs:
             gh release upload "${TAG}" dist/release/* --clobber
           else
             TAG_NOTES=""
+            git fetch --force --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}" 2>/dev/null || true
             if [ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" = "tag" ]; then
-              TAG_NOTES=$(git tag -l --format='%(contents)' "${TAG}")
+              TAG_SUBJECT=$(git tag -l --format='%(contents:subject)' "${TAG}")
+              TAG_BODY=$(git tag -l --format='%(contents:body)' "${TAG}")
+              if [ -n "${TAG_BODY}" ]; then
+                TAG_NOTES=$(printf '%s\n\n%s' "${TAG_SUBJECT}" "${TAG_BODY}")
+              else
+                TAG_NOTES="${TAG_SUBJECT}"
+              fi
             fi
             if [ -n "${TAG_NOTES}" ]; then
               gh release create "${TAG}" dist/release/* \

@@ -102,3 +102,32 @@ func TestClientHandlerLegacyV3FeedLinks(t *testing.T) {
 		})
 	}
 }
+
+func TestClientProxyPreservesForwardedProto(t *testing.T) {
+	var gotProto, gotPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotProto = r.Header.Get("X-Forwarded-Proto")
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	h := clientProxyHandler(upstream.URL, "/audiobookshelf")
+
+	req := httptest.NewRequest(http.MethodGet, "/login", nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	testassert.RequireStatus(t, rec, http.StatusOK, "https forwarded")
+	if gotProto != "https" || gotPath != "/audiobookshelf/login" {
+		t.Fatalf("forwarded proto=%q path=%q, want https /audiobookshelf/login", gotProto, gotPath)
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	testassert.RequireStatus(t, rec2, http.StatusOK, "default http")
+	if gotProto != "http" || gotPath != "/audiobookshelf" {
+		t.Fatalf("default proto=%q path=%q, want http /audiobookshelf", gotProto, gotPath)
+	}
+}

@@ -24,9 +24,13 @@ func clientProxyHandler(targetURL, basePath string) http.Handler {
 	base := strings.TrimRight(basePath, "/")
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
+			origProto := pr.In.Header.Get("X-Forwarded-Proto")
 			pr.SetURL(target)
 			pr.Out.Host = pr.In.Host
 			pr.SetXForwarded()
+			if pr.In.TLS == nil && origProto != "" {
+				pr.Out.Header.Set("X-Forwarded-Proto", origProto)
+			}
 			if base != "" {
 				p := pr.Out.URL.Path
 				if p == "/" {
