@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -251,11 +252,8 @@ func (c *apiClient) lastPositionsChunk(ctx context.Context, m Marketplace, cred 
 }
 
 func overflowStatus(err error) bool {
-	var se *statusError
-	if !asStatus(err, &se) {
-		return false
-	}
-	return se.Status == http.StatusBadRequest || se.Status == http.StatusRequestURITooLong
+	status, ok := statusCode(err)
+	return ok && (status == http.StatusBadRequest || status == http.StatusRequestURITooLong)
 }
 
 func (c *apiClient) putPosition(ctx context.Context, m Marketplace, cred credentials, asin, acr string, positionMs int64) (credentials, error) {
@@ -382,21 +380,17 @@ type statusError struct {
 
 func (e *statusError) Error() string { return fmt.Sprintf("Audible HTTP %d", e.Status) }
 
-func asStatus(err error, dest **statusError) bool {
-	if err == nil {
-		return false
+func statusCode(err error) (int, bool) {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return 0, false
 	}
-	se, ok := err.(*statusError)
-	if !ok {
-		return false
-	}
-	*dest = se
-	return true
+	return se.Status, true
 }
 
 func isUnauthorized(err error) bool {
-	var se *statusError
-	return asStatus(err, &se) && (se.Status == http.StatusUnauthorized || se.Status == http.StatusForbidden)
+	status, ok := statusCode(err)
+	return ok && (status == http.StatusUnauthorized || status == http.StatusForbidden)
 }
 
 func (c *apiClient) do(req *http.Request, dest any) error {

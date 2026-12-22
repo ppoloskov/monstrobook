@@ -95,7 +95,7 @@ func openStore(path string, secret []byte) (*store, error) {
 		return nil, fmt.Errorf("open audible store: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(storeSchema); err != nil {
+	if _, err := db.ExecContext(context.Background(), storeSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init audible store: %w", err)
 	}
@@ -283,7 +283,7 @@ ON CONFLICT(user_id, asin) DO UPDATE SET acr=excluded.acr`, userID, asin, acr)
 // migrateStore keeps older sidecar files readable. CREATE TABLE IF NOT EXISTS
 // does not change an existing table, so new columns would be added here.
 func migrateStore(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(accounts)`)
+	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(accounts)`)
 	if err != nil {
 		return fmt.Errorf("inspect audible accounts: %w", err)
 	}
@@ -303,12 +303,12 @@ func migrateStore(db *sql.DB) error {
 		return err
 	}
 	if !have["interval_minutes"] {
-		if _, err := db.Exec(`ALTER TABLE accounts ADD COLUMN interval_minutes INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if _, err := db.ExecContext(context.Background(), `ALTER TABLE accounts ADD COLUMN interval_minutes INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("migrate audible interval: %w", err)
 		}
 	}
 	if !have["pull_timeout_seconds"] {
-		if _, err := db.Exec(`ALTER TABLE accounts ADD COLUMN pull_timeout_seconds INTEGER NOT NULL DEFAULT 3`); err != nil {
+		if _, err := db.ExecContext(context.Background(), `ALTER TABLE accounts ADD COLUMN pull_timeout_seconds INTEGER NOT NULL DEFAULT 3`); err != nil {
 			return fmt.Errorf("migrate audible pull timeout: %w", err)
 		}
 	}
