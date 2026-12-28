@@ -43,6 +43,34 @@ type Handler struct {
 	closed        bool
 	sessions      map[string]*session
 	shareSessions func() []any // returns active share sessions ([]any because playback cannot import share)
+	audiblePull   func(ctx context.Context, user *auth.Principal, libraryItemID, episodeID string)
+	audiblePush   func(userID, libraryItemID, episodeID string, flush bool)
+}
+
+// SetAudibleHooks installs optional Audible progress hooks. Pull runs before
+// play reads the stored position; Push is expected to return immediately.
+func (h *Handler) SetAudibleHooks(pull func(context.Context, *auth.Principal, string, string), push func(string, string, string, bool)) {
+	h.mu.Lock()
+	h.audiblePull, h.audiblePush = pull, push
+	h.mu.Unlock()
+}
+
+func (h *Handler) pullAudible(ctx context.Context, user *auth.Principal, libraryItemID, episodeID string) {
+	h.mu.Lock()
+	fn := h.audiblePull
+	h.mu.Unlock()
+	if fn != nil {
+		fn(ctx, user, libraryItemID, episodeID)
+	}
+}
+
+func (h *Handler) pushAudible(userID, libraryItemID, episodeID string, flush bool) {
+	h.mu.Lock()
+	fn := h.audiblePush
+	h.mu.Unlock()
+	if fn != nil {
+		fn(userID, libraryItemID, episodeID, flush)
+	}
 }
 
 // New returns a Handler; settings supplies the sorting prefixes of the item view

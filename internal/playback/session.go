@@ -309,6 +309,7 @@ func (h *Handler) reapIdle(now time.Time) {
 	h.mu.Unlock()
 	for _, s := range expired {
 		h.emit.ToUser(s.UserID, "user_session_closed", s.ID)
+		h.pushAudible(s.UserID, s.LibraryItemID, db.Val(s.EpisodeID), true)
 		s.stream.stop(s.ID)
 		slog.Info("playback session reaped due to inactivity", "session", s.ID, "user", s.UserID)
 	}

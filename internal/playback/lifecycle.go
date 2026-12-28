@@ -66,6 +66,7 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request, user *auth.Princ
 	if len(m.files) == 0 {
 		return httpx.NotFound()
 	}
+	h.pullAudible(ctx, user, m.item.ID, episodeID)
 	req, err := decodeBody[startRequest](w, r)
 	if err != nil {
 		return err
@@ -332,6 +333,7 @@ func (h *Handler) closeSession(w http.ResponseWriter, r *http.Request, user *aut
 	// Upstream emits user_stream_update before removing the session from memory.
 	h.emit.ToAdmins("user_stream_update", onlineUserOf(owner, h.userStreamSession(snap.UserID)))
 	h.emit.ToUser(snap.UserID, "user_session_closed", snap.ID)
+	h.pushAudible(snap.UserID, snap.LibraryItemID, db.Val(snap.EpisodeID), true)
 	h.remove(snap.ID)
 	return ok(w)
 }
@@ -405,6 +407,7 @@ func (h *Handler) applySyncWithClosing(ctx context.Context, id string, req syncR
 	if progressUpdated {
 		h.emit.ToUser(next.UserID, "user_item_progress_updated", ev)
 	}
+	h.pushAudible(next.UserID, next.LibraryItemID, db.Val(next.EpisodeID), false)
 	return next, nil
 }
 

@@ -22,6 +22,9 @@ func (h *Handler) allProgress(w http.ResponseWriter, r *http.Request, me *auth.P
 }
 
 func (h *Handler) getProgress(w http.ResponseWriter, r *http.Request, me *auth.Principal) error {
+	if h.deps.OnProgressRead != nil {
+		h.deps.OnProgressRead(r.Context(), me, r.PathValue("id"), r.PathValue("episodeId"))
+	}
 	progress, err := h.playback.Progress().ReadOne(r.Context(), me.ID, r.PathValue("id"), r.PathValue("episodeId"))
 	if err != nil {
 		return err
@@ -73,6 +76,9 @@ func (h *Handler) batchUpdateProgress(w http.ResponseWriter, r *http.Request, me
 	for _, update := range batch {
 		if _, err := h.playback.Progress().Apply(r.Context(), me, update); err == nil {
 			updated = true
+			if h.deps.OnProgressWrite != nil {
+				h.deps.OnProgressWrite(me.ID, update.LibraryItemID, update.EpisodeID)
+			}
 		}
 	}
 	if updated {
@@ -95,6 +101,9 @@ func (h *Handler) updateProgress(w http.ResponseWriter, r *http.Request, me *aut
 	update.LibraryItemID, update.EpisodeID = r.PathValue("id"), r.PathValue("episodeId")
 	if _, err := h.playback.Progress().Apply(r.Context(), me, update); err != nil {
 		return err
+	}
+	if h.deps.OnProgressWrite != nil {
+		h.deps.OnProgressWrite(me.ID, update.LibraryItemID, update.EpisodeID)
 	}
 	if _, err := h.emitUserUpdate(r.Context(), me.User); err != nil {
 		return err

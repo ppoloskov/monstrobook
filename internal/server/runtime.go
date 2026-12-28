@@ -14,6 +14,7 @@ import (
 	"github.com/robfig/cron/v3"
 
 	"monstrobook/internal/admin"
+	"monstrobook/internal/audible"
 	"monstrobook/internal/auth"
 	"monstrobook/internal/author"
 	"monstrobook/internal/backup"
@@ -153,6 +154,22 @@ func (rt *Runtime) build(getenv func(string) string, restore backup.Restore) (er
 
 	shares := share.New(rt.data, emit, cfg.RouterBasePath)
 	rt.playback.SetShareSessions(shares.OpenSessions)
+	secret := []byte(cfg.JWTSecret)
+	if len(secret) == 0 {
+		secret = []byte(rt.settings.Server().TokenSecret)
+	}
+	audibleSync, err := audible.New(rt.data, rt.auth, rt.playback.Progress(), emit, audible.Options{
+		ConfigDir: cfg.ConfigPath, Secret: secret, BasePath: cfg.RouterBasePath,
+	})
+	if err != nil {
+		return err
+	}
+	rt.own(audibleSync.Close)
+	items.SetOnOpen(audibleSync.PullItem)
+	rt.playback.SetAudibleHooks(audibleSync.PullItem, audibleSync.PushItem)
+	users.SetAudibleHooks(audibleSync.PullItem, func(userID, itemID, episodeID string) {
+		audibleSync.PushItem(userID, itemID, episodeID, true)
+	})
 
 	// Settings changes reach the running server (log level, daily log retention,
 	// watcher toggle); backup follows them itself.
@@ -173,7 +190,7 @@ func (rt *Runtime) build(getenv func(string) string, restore backup.Restore) (er
 	routes := http.NewServeMux()
 	for _, domain := range []interface{ Routes(*http.ServeMux) }{
 		lists, items, libs, authors, browse.New(rt.data, rt.settings, emit, filters), adm, toolbox, rt.metadata,
-		shares, users, rt.playback, notifier,
+		shares, users, rt.playback, audibleSync, notifier,
 		mail.New(rt.data, rt.settings, emit), rt.scanner, podcasts, backups,
 	} {
 		domain.Routes(routes)
