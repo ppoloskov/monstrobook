@@ -117,11 +117,13 @@ type Deps struct {
 
 // Handler serves the item read, edit, match and delete routes.
 type Handler struct {
-	db       *db.DB
-	settings *settings.Store
-	emit     events.Emitter
-	deps     Deps
-	client   *http.Client // fetches cover URLs; refuses private addresses
+	db         *db.DB
+	settings   *settings.Store
+	emit       events.Emitter
+	deps       Deps
+	client     *http.Client // fetches cover URLs; refuses private addresses
+	coverPaths *coverPathCache
+	filePaths  *filePathCache
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -133,14 +135,22 @@ type Handler struct {
 // New returns a Handler.
 func New(d *db.DB, settings *settings.Store, emit events.Emitter, deps Deps) *Handler {
 	ctx, cancel := context.WithCancel(context.Background())
+	covers := newCoverPathCache()
+	files := newFilePathCache()
+	if d != nil {
+		d.AddWriteHook(covers.onDBWrite)
+		d.AddWriteHook(files.onDBWrite)
+	}
 	return &Handler{
-		db:       d,
-		settings: settings,
-		emit:     emit,
-		deps:     deps,
-		client:   httpx.NewSafeClient(),
-		ctx:      ctx,
-		cancel:   cancel,
+		db:         d,
+		settings:   settings,
+		emit:       emit,
+		deps:       deps,
+		client:     httpx.NewSafeClient(),
+		coverPaths: covers,
+		filePaths:  files,
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 }
 
